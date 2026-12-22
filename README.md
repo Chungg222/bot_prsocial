@@ -59,7 +59,7 @@ Kiểm tra kết nối từ VPS bằng `curl -fsS "$WEBKEY_URL/api/health"` sau 
 
 ## Chạy nhiều người tự kích hoạt trên Altare
 
-Trong Variables của app, đặt các biến dưới đây. Mỗi người tự nhập key WebKey và token PR.SOCIAL của mình trong chat riêng với bot. Nếu dùng Docker App, đặt **Data folder** thành `/data` để hồ sơ và hàng đợi còn sau khi triển khai lại. Với app GitHub đang chạy thử, có thể bỏ `TELEGRAM_QUEUE_DB` để dùng đường dẫn mặc định trong thư mục app.
+Trong Variables của app, đặt các biến dưới đây. Mỗi người tự nhập key WebKey và token PR.SOCIAL của mình trong chat riêng với bot. Khi có `TELEGRAM_ADMIN_ID` và không đặt `TELEGRAM_OWNER_ID` hay `TELEGRAM_USERS_FILE`, bot mặc định dùng chế độ tự kích hoạt. `TELEGRAM_SELF_SERVICE=1` cũng có thể bật chế độ này trực tiếp.
 
 ```dotenv
 TELEGRAM_BOT_TOKEN=<token do BotFather cấp>
@@ -69,7 +69,7 @@ TELEGRAM_SELF_SERVICE=1
 TELEGRAM_QUEUE_DB=/data/telegram_queue.sqlite3
 ```
 
-Đường dẫn SQLite mặc định là `bot-data/telegram_queue.sqlite3`. Giữ file SQLite trong một thư mục lưu bền chỉ tài khoản chạy bot truy cập được. File này lưu token PR.SOCIAL và key WebKey của từng người để bot dùng lại sau khi khởi động. Khi chuyển từ `TELEGRAM_USERS_FILE` sang chế độ tự kích hoạt, người dùng gửi `/activate` để tạo hồ sơ trong SQLite.
+Nếu dùng Docker App, đặt **Data folder** thành `/data` để hồ sơ và hàng đợi còn sau khi triển khai lại. Với app GitHub đang chạy thử, có thể bỏ `TELEGRAM_QUEUE_DB` để dùng `bot-data/telegram_queue.sqlite3`. Giữ SQLite trong thư mục lưu bền chỉ tài khoản chạy bot truy cập được. File này lưu token PR.SOCIAL và key WebKey của từng người. Khi chuyển từ `TELEGRAM_USERS_FILE` sang chế độ tự kích hoạt, người dùng gửi `/activate` để tạo hồ sơ trong SQLite.
 
 1. Người dùng mở chat riêng với bot và gửi `/start`.
 2. Gửi `/activate <key_WebKey> <token_PR_SOCIAL>`. Bot kiểm tra cả hai trước khi lưu và gắn hồ sơ với Telegram ID người gửi.

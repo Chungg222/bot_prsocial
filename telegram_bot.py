@@ -387,13 +387,18 @@ def main():
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise SystemExit("Hãy đặt TELEGRAM_BOT_TOKEN bằng token do BotFather cấp.")
     users_path = os.getenv("TELEGRAM_USERS_FILE", "").strip()
-    if os.getenv("TELEGRAM_SELF_SERVICE") == "1":
+    owner = os.getenv("TELEGRAM_OWNER_ID", "").strip()
+    admin = os.getenv("TELEGRAM_ADMIN_ID", "").strip()
+    self_service = os.getenv("TELEGRAM_SELF_SERVICE", "").strip()
+    if self_service not in {"", "0", "1"}:
+        raise SystemExit("TELEGRAM_SELF_SERVICE phải là 1 để bật, 0 để tắt hoặc để trống.")
+    auto_self_service = bool(admin) and not (users_path or owner)
+    if self_service == "1" or (not self_service and auto_self_service):
         run_multiuser(token, None, self_service=True)
         return
     if users_path:
         run_multiuser(token, users_path)
         return
-    owner = os.getenv("TELEGRAM_OWNER_ID", "").strip()
     try:
         owner_id = positive_id(owner) if owner else None
     except ValueError:
@@ -405,7 +410,8 @@ def main():
     webkey_url = os.getenv("WEBKEY_URL", "").strip()
     webkey_license = os.getenv("WEBKEY_LICENSE_KEY", "").strip()
     if bool(webkey_url) != bool(webkey_license):
-        raise SystemExit("Hãy cấu hình cả WEBKEY_URL và WEBKEY_LICENSE_KEY để dùng WebKey.")
+        raise SystemExit("Ở chế độ một người, hãy đặt cả WEBKEY_URL và WEBKEY_LICENSE_KEY. "
+                         "Để người dùng tự kích hoạt, đặt TELEGRAM_SELF_SERVICE=1.")
     client = PRSocialClient(api_token if owner_id else "", program_header=config.get("program_header"))
     with requests.Session() as session:
         try:

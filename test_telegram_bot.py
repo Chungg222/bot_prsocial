@@ -1,3 +1,4 @@
+import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from multiuser import UpdateQueue, load_users
 from prsocial import PRSocialAPIError, PRSocialClient
-from telegram_bot import activate_user, poll, process_users, reply_to
+from telegram_bot import activate_user, main, poll, process_users, reply_to
 from webkey import WebKeyGate
 
 
@@ -123,6 +124,22 @@ def private_update(update_id, user_id, text):
 
 
 class MultiUserTest(unittest.TestCase):
+    @patch("telegram_bot.run_multiuser")
+    def test_admin_config_defaults_to_self_service(self, multiuser):
+        env = {"TELEGRAM_BOT_TOKEN": "123:fixture", "TELEGRAM_ADMIN_ID": "42",
+               "WEBKEY_URL": "https://webkey.example"}
+        with patch.dict(os.environ, env, clear=True):
+            main()
+        multiuser.assert_called_once_with("123:fixture", None, self_service=True)
+
+    @patch("telegram_bot.run_multiuser")
+    def test_admin_does_not_override_users_file_when_mode_is_unset(self, multiuser):
+        env = {"TELEGRAM_BOT_TOKEN": "123:fixture", "TELEGRAM_ADMIN_ID": "42",
+               "WEBKEY_URL": "https://webkey.example", "TELEGRAM_USERS_FILE": "users.json"}
+        with patch.dict(os.environ, env, clear=True):
+            main()
+        multiuser.assert_called_once_with("123:fixture", "users.json")
+
     @patch("telegram_bot.send_reply")
     @patch("telegram_bot.telegram", return_value=True)
     def test_admin_menu_and_actions_are_scoped_to_admin_chat(self, telegram, send):
