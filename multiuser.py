@@ -1,0 +1,116 @@
+"""Cấu hình người dùng và hàng đợi bền vững cho một tiến trình Telegram."""
+
+import json
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+from threading import Condition
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("File cấu hình có trường hoặc Telegram ID trùng.")
+    return fields
+
+
+def load_users(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+    if not isinstance(data, dict) or not data:
+        raise ValueError("Cấu hình người dùng phải là bảng Telegram ID.")
+    users = {}
+    tokens = set()
+    for user_id, profile in data.items():
+        if not re.fullmatch(r"[1-9][0-9]{0,15}", user_id) or not isinstance(profile, dict):
+            raise ValueError("Hồ sơ Telegram không hợp lệ.")
+        token = profile.get("pr_social_api_token")
+        key = profile.get("webkey_license_key")
+        if not isinstance(token, str) or not re.fullmatch(r"prsa_[A-Za-z0-9_-]+", token.strip()):
+            raise ValueError("Mỗi hồ sơ cần token PR.SOCIAL hợp lệ.")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Z0-9-]{4,64}", key.strip().upper()):
+            raise ValueError("Mỗi hồ sơ cần key WebKey hợp lệ.")
+        token = token.strip()
+        if token in tokens:
+            raise ValueError("Hai Telegram ID đang dùng chung token PR.SOCIAL.")
+        tokens.add(token)
+        users[int(user_id)] = (token, key.strip())
+    return users
+
+
+class UpdateQueue:
+    def __init__(self, path):
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS pending (
+                update_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                message TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS telegram_offset (
+                id INTEGER PRIMARY KEY, next_id INTEGER NOT NULL, received_at INTEGER NOT NULL
+            );
+        """)
+        self.condition = Condition()
+        self.running_users = set()
+        self.stopping = False
+
+    def offset(self):
+        with self.condition:
+            saved = self.db.execute("SELECT next_id, received_at FROM telegram_offset WHERE id = 1").fetchone()
+            # Telegram can choose a new update ID after a week without updates.
+            return saved[0] if saved and time.time() - saved[1] < 6 * 86400 else 0
+
+    def limit(self):
+        with self.condition:
+            return min(100, max(0, 400 - self.db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]))
+
+    def add(self, updates, users):
+        if not updates:
+            return
+        with self.condition, self.db:
+            for update in updates:
+                message = update.get("message", {})
+                chat = message.get("chat", {})
+                user_id = message.get("from", {}).get("id")
+                parts = message.get("text", "").split(maxsplit=1)
+                if (chat.get("type") != "private" or user_id is None or chat.get("id") != user_id
+                        or not parts or not parts[0].startswith("/")):
+                    continue
+                if user_id not in users and parts[0].split("@", 1)[0].lower() != "/id":
+                    continue
+                command_message = {"chat": {"type": "private", "id": user_id},
+                                   "from": {"id": user_id}, "text": message["text"]}
+                self.db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?)",
+                                (update["update_id"], user_id, json.dumps(command_message)))
+            self.db.execute("INSERT OR REPLACE INTO telegram_offset VALUES (1, ?, ?)",
+                            (max(item["update_id"] for item in updates) + 1, int(time.time())))
+            self.condition.notify_all()
+
+    def take(self):
+        with self.condition:
+            while not self.stopping:
+                rows = self.db.execute("SELECT update_id, user_id, message FROM pending ORDER BY update_id")
+                for update_id, user_id, message in rows:
+                    if user_id not in self.running_users:
+                        self.running_users.add(user_id)
+                        return update_id, user_id, json.loads(message)
+                self.condition.wait()
+        return None
+
+    def finish(self, update_id, user_id):
+        with self.condition, self.db:
+            self.db.execute("DELETE FROM pending WHERE update_id = ?", (update_id,))
+            self.running_users.remove(user_id)
+            self.condition.notify_all()
+
+    def stop(self):
+        with self.condition:
+            self.stopping = True
+            self.condition.notify_all()
+
+    def close(self):
+        self.db.close()

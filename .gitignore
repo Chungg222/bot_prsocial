@@ -1,0 +1,9 @@
+/bot-data/
+/.env
+/.env.*
+/config.json
+/Public API Documentation - PR.SOCIAL.html
+/Public API Documentation - PR.SOCIAL_files/
+*.sqlite3
+*.sqlite3-*
+__pycache__/
