@@ -125,6 +125,65 @@ def private_update(update_id, user_id, text):
 class MultiUserTest(unittest.TestCase):
     @patch("telegram_bot.send_reply")
     @patch("telegram_bot.telegram", return_value=True)
+    def test_admin_menu_and_actions_are_scoped_to_admin_chat(self, telegram, send):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            worker = Mock(spec=PRSocialClient)
+            users = {42: (worker, Mock(denial=lambda: None))}
+            admin_id = 99
+
+            def callback(update_id, sender, data):
+                return {"update_id": update_id, "callback_query": {
+                    "id": f"cb{update_id}", "from": {"id": sender}, "data": data,
+                    "message": {"message_id": 11, "chat": {"id": admin_id, "type": "private"}},
+                }}
+
+            updates = [private_update(1, 42, "/admin"), callback(2, 42, "admin:lock:42:1"),
+                       private_update(3, admin_id, "/admin"), callback(4, admin_id, "admin:lock:42:1"),
+                       private_update(5, 42, "/take 1 worker"), callback(6, admin_id, "admin:unlock:42:1")]
+            inbox.add(updates, users, self_service=True, admin_id=admin_id)
+            replied = Event()
+            send.side_effect = lambda *args, **kwargs: replied.set() if send.call_count == 5 else None
+            with ThreadPoolExecutor(1) as workers:
+                job = workers.submit(process_users, inbox, "123:test", users, "https://webkey.example", admin_id)
+                try:
+                    self.assertTrue(replied.wait(3))
+                finally:
+                    inbox.stop()
+                job.result(timeout=3)
+
+            denied, dashboard, locked, blocked, unlocked = send.call_args_list
+            self.assertIn("dành cho quản trị viên", denied.args[3])
+            self.assertIn("Hồ sơ đã kích hoạt: 1", dashboard.args[3])
+            self.assertEqual(dashboard.kwargs["keyboard"][0][0]["callback_data"], "admin:users:1")
+            self.assertIn("Đã khóa", locked.args[3])
+            self.assertEqual(locked.kwargs["edit_id"], 11)
+            self.assertIn("đang bị quản trị viên khóa", blocked.args[3])
+            worker.get_order.assert_not_called()
+            self.assertIn("Đã mở khóa", unlocked.args[3])
+            self.assertEqual([call.kwargs["callback_query_id"] for call in telegram.call_args_list], ["cb4", "cb6"])
+            self.assertEqual(inbox.blocked_users(), set())
+            inbox.close()
+
+    @patch("telegram_bot.PRSocialClient")
+    def test_block_persists_and_prevents_activation_after_restart(self, pr):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            inbox.set_blocked(42, True)
+            inbox.close()
+            inbox = UpdateQueue(path)
+            reply = activate_user(inbox, {}, 42, "KEY-NEW prsa_new", "https://webkey.example")
+            self.assertIn("đang bị quản trị viên khóa", reply)
+            pr.assert_not_called()
+            self.assertFalse(inbox.save_profile(42, "prsa_new", "KEY-NEW"))
+            inbox.set_blocked(42, False)
+            self.assertTrue(inbox.save_profile(42, "prsa_new", "KEY-NEW"))
+            inbox.close()
+
+    @patch("telegram_bot.send_reply")
+    @patch("telegram_bot.telegram", return_value=True)
     @patch("telegram_bot.WebKeyGate")
     @patch("telegram_bot.PRSocialClient")
     def test_self_service_deletes_message_and_activates_own_profile(self, pr, webkey, telegram, send):

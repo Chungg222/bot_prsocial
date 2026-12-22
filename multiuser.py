@@ -57,6 +57,7 @@ class UpdateQueue:
             CREATE TABLE IF NOT EXISTS profiles (
                 user_id INTEGER PRIMARY KEY, api_token TEXT NOT NULL UNIQUE, webkey TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS blocked_users (user_id INTEGER PRIMARY KEY);
         """)
         self.condition = Condition()
         self.running_users = set()
@@ -75,13 +76,31 @@ class UpdateQueue:
 
     def save_profile(self, user_id, token, key):
         with self.condition, self.db:
+            if self.is_blocked(user_id):
+                return False
             self.db.execute("""INSERT INTO profiles VALUES (?, ?, ?)
                                ON CONFLICT(user_id) DO UPDATE SET api_token = excluded.api_token,
                                webkey = excluded.webkey""", (user_id, token, key))
+            return True
 
     def delete_profile(self, user_id):
         with self.condition, self.db:
             self.db.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
+
+    def is_blocked(self, user_id):
+        with self.condition:
+            return self.db.execute("SELECT 1 FROM blocked_users WHERE user_id = ?", (user_id,)).fetchone() is not None
+
+    def blocked_users(self):
+        with self.condition:
+            return {user_id for (user_id,) in self.db.execute("SELECT user_id FROM blocked_users")}
+
+    def set_blocked(self, user_id, blocked):
+        with self.condition, self.db:
+            if blocked:
+                self.db.execute("INSERT OR IGNORE INTO blocked_users VALUES (?)", (user_id,))
+            else:
+                self.db.execute("DELETE FROM blocked_users WHERE user_id = ?", (user_id,))
 
     def offset(self):
         with self.condition:
@@ -93,12 +112,20 @@ class UpdateQueue:
         with self.condition:
             return min(100, max(0, 400 - self.db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]))
 
-    def add(self, updates, users, self_service=False):
+    def add(self, updates, users, self_service=False, admin_id=None):
         if not updates:
             return
         with self.condition, self.db:
             for update in updates:
                 message = update.get("message", {})
+                callback = update.get("callback_query")
+                if callback:
+                    source = callback.get("message", {})
+                    chat = source.get("chat", {})
+                    if (admin_id is None or callback.get("from", {}).get("id") != admin_id
+                            or chat.get("type") != "private" or chat.get("id") != admin_id):
+                        continue
+                    message = {"chat": chat, "from": callback["from"], "text": "/admin"}
                 chat = message.get("chat", {})
                 user_id = message.get("from", {}).get("id")
                 parts = message.get("text", "").split(maxsplit=1)
@@ -106,7 +133,7 @@ class UpdateQueue:
                         or not parts or not parts[0].startswith("/")):
                     continue
                 command = parts[0].split("@", 1)[0].lower()
-                if not self_service and user_id not in users and command != "/id":
+                if not self_service and user_id not in users and command != "/id" and user_id != admin_id:
                     continue
                 activation = command == "/activate"
                 if activation and not self_service:
@@ -115,6 +142,9 @@ class UpdateQueue:
                                    "from": {"id": user_id}, "text": "/activate" if activation else message["text"]}
                 if activation:
                     command_message["message_id"] = message.get("message_id")
+                if callback:
+                    command_message["admin_callback"] = {"id": callback["id"], "data": callback.get("data", ""),
+                                                         "message_id": source["message_id"]}
                 inserted = self.db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?)",
                                            (update["update_id"], user_id, json.dumps(command_message)))
                 if activation and inserted.rowcount:

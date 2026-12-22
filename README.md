@@ -63,6 +63,7 @@ Trong Variables của app, đặt các biến dưới đây. Mỗi người tự
 
 ```dotenv
 TELEGRAM_BOT_TOKEN=<token do BotFather cấp>
+TELEGRAM_ADMIN_ID=<Telegram ID của quản trị viên>
 WEBKEY_URL=https://cetustech-webkey.go.altare.global
 TELEGRAM_SELF_SERVICE=1
 TELEGRAM_QUEUE_DB=/data/telegram_queue.sqlite3
@@ -75,6 +76,12 @@ TELEGRAM_QUEUE_DB=/data/telegram_queue.sqlite3
 3. Gửi `/services` để kiểm tra. Có thể gửi lại `/activate` để đổi thông tin, hoặc `/logout` để gỡ hồ sơ khỏi bot.
 
 Telegram nhận tin nhắn kích hoạt như tin nhắn chat thông thường. Bot gửi yêu cầu xóa tin nhắn đó, không lặp lại thông tin xác thực trong phản hồi và tránh ghi nội dung `/activate` vào hàng đợi SQLite. Nếu bot báo xóa chưa thành công, người dùng hãy xóa tin nhắn trong Telegram. [Quyền xóa tin nhắn của bot](https://core.telegram.org/bots/api#deletemessage)
+
+### Bảng điều khiển quản trị
+
+Dùng `/id` để lấy Telegram ID của bạn, đặt `TELEGRAM_ADMIN_ID` trong Variables rồi triển khai lại. Từ ID đó, gửi `/admin` trong chat riêng để xem số hồ sơ, mở danh sách người dùng và khóa hoặc mở khóa từng người. Màn hình chỉ hiển thị ID và trạng thái. Quản trị viên có thể dùng màn hình ngay cả khi chưa gửi `/activate`.
+
+Bot lưu trạng thái khóa trong SQLite và kiểm tra trước khi chạy lệnh PR.SOCIAL hoặc lưu một lần kích hoạt mới. Lệnh PR.SOCIAL đã gửi đi có thể hoàn tất trước khi khóa có hiệu lực. Sau khi mở khóa, người dùng có thể dùng lại hồ sơ đã lưu nếu key vẫn hợp lệ.
 
 ## Chạy nhiều người bằng hồ sơ do quản trị viên nhập
 

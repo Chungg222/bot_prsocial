@@ -11,6 +11,7 @@ from pathlib import Path
 
 import requests
 
+from admin_panel import admin_screen
 from multiuser import UpdateQueue, load_users
 from prsocial import PRSocialAPIError, PRSocialClient, load_config
 from webkey import WebKeyGate, verify_endpoint
@@ -50,6 +51,7 @@ PR_ERRORS = {
 }
 
 PAGE_SIZE = 12
+BLOCKED_MESSAGE = "Telegram ID của bạn đang bị quản trị viên khóa quyền dùng bot."
 ACTIVATION_HELP = (
     "Gửi /activate <key_WebKey> <token_PR_SOCIAL> trong chat riêng để kích hoạt hoặc đổi thông tin. "
     "Bot sẽ xóa tin nhắn chứa key và token sau khi nhận. Gửi /logout để gỡ thông tin đã lưu."
@@ -193,11 +195,12 @@ def telegram(session, token, method, **payload):
     return data["result"]
 
 
-def get_updates(session, token, offset, limit=100):
+def get_updates(session, token, offset, limit=100, admin_enabled=False):
+    allowed_updates = ["message", "callback_query"] if admin_enabled else ["message"]
     while True:
         try:
             return telegram(session, token, "getUpdates", timeout=25, offset=offset,
-                            limit=limit, allowed_updates=["message"])
+                            limit=limit, allowed_updates=allowed_updates)
         except TelegramError as err:
             if err.code in {401, 404, 409}:
                 raise SystemExit(f"{err} Kiểm tra token, webhook hoặc tiến trình bot đang chạy.") from None
@@ -205,14 +208,20 @@ def get_updates(session, token, offset, limit=100):
             time.sleep(err.retry_after)
 
 
-def send_reply(session, token, message, reply):
+def send_reply(session, token, message, reply, keyboard=None, edit_id=None):
     if not reply:
         return
     payload = {"chat_id": message["chat"]["id"], "text": reply,
                "link_preview_options": {"is_disabled": True}}
+    method = "sendMessage"
+    if keyboard is not None:
+        payload["reply_markup"] = {"inline_keyboard": keyboard}
+    if edit_id is not None:
+        method = "editMessageText"
+        payload["message_id"] = edit_id
     for attempt in range(2):
         try:
-            telegram(session, token, "sendMessage", **payload)
+            telegram(session, token, method, **payload)
             return
         except TelegramError as err:
             if attempt or (err.code not in {0, 429} and err.code < 500):
@@ -232,6 +241,8 @@ def poll(session, token, owner_id, client, webkey=None):
 
 
 def activate_user(inbox, users, user_id, credentials, url):
+    if inbox.is_blocked(user_id):
+        return BLOCKED_MESSAGE
     if credentials is None:
         return "Lệnh kích hoạt bị gián đoạn khi bot khởi động lại. Hãy gửi lại lệnh /activate."
     args = credentials.split()
@@ -252,7 +263,8 @@ def activate_user(inbox, users, user_id, credentials, url):
         denial = webkey.denial()
         if denial is not None:
             return denial
-        inbox.save_profile(user_id, api_token, key)
+        if not inbox.save_profile(user_id, api_token, key):
+            return BLOCKED_MESSAGE
         previous = users.get(user_id)
         users[user_id] = (client, webkey)
         saved = True
@@ -268,13 +280,28 @@ def activate_user(inbox, users, user_id, credentials, url):
             client.session.close()
 
 
-def process_users(inbox, token, users, self_service_url=None):
+def process_users(inbox, token, users, self_service_url=None, admin_id=None):
     with requests.Session() as session:
         while (job := inbox.take()) is not None:
             update_id, user_id, message = job
             client, webkey = users.get(user_id, (None, None))
             try:
                 command = message["text"].split(maxsplit=1)[0].split("@", 1)[0].lower()
+                if command == "/admin":
+                    if user_id != admin_id or message["chat"]["id"] != admin_id:
+                        send_reply(session, token, message, "Bảng điều khiển dành cho quản trị viên.")
+                        continue
+                    callback = message.get("admin_callback")
+                    if callback:
+                        try:
+                            telegram(session, token, "answerCallbackQuery", callback_query_id=callback["id"])
+                        except TelegramError:
+                            pass
+                    action = callback["data"] if callback else "admin:home"
+                    text, keyboard = admin_screen(inbox, set(users.copy()), admin_id, action)
+                    send_reply(session, token, message, text, keyboard=keyboard,
+                               edit_id=callback["message_id"] if callback else None)
+                    continue
                 if self_service_url and command == "/activate":
                     try:
                         deleted = telegram(session, token, "deleteMessage", chat_id=user_id,
@@ -289,6 +316,8 @@ def process_users(inbox, token, users, self_service_url=None):
                     if users.pop(user_id, None) is not None:
                         client.session.close()
                     reply = "Đã gỡ thông tin xác thực của bạn khỏi bot."
+                elif command != "/id" and inbox.is_blocked(user_id):
+                    reply = BLOCKED_MESSAGE
                 elif self_service_url and client is None and command != "/id":
                     reply = ACTIVATION_HELP
                 else:
@@ -303,9 +332,9 @@ def process_users(inbox, token, users, self_service_url=None):
                 inbox.finish(update_id, user_id)
 
 
-def poll_multiuser(session, token, users, inbox, self_service_url=None):
+def poll_multiuser(session, token, users, inbox, self_service_url=None, admin_id=None):
     with ThreadPoolExecutor(max_workers=4) as workers:
-        running = [workers.submit(process_users, inbox, token, users, self_service_url) for _ in range(4)]
+        running = [workers.submit(process_users, inbox, token, users, self_service_url, admin_id) for _ in range(4)]
         try:
             while True:
                 for worker in running:
@@ -315,13 +344,18 @@ def poll_multiuser(session, token, users, inbox, self_service_url=None):
                 if not limit:
                     time.sleep(1)
                     continue
-                inbox.add(get_updates(session, token, inbox.offset(), limit), users, bool(self_service_url))
+                updates = get_updates(session, token, inbox.offset(), limit, admin_enabled=admin_id is not None)
+                inbox.add(updates, users, bool(self_service_url), admin_id)
         finally:
             inbox.stop()
 
 
 def run_multiuser(token, users_path, self_service=False):
     url = os.getenv("WEBKEY_URL", "").strip()
+    admin = os.getenv("TELEGRAM_ADMIN_ID", "").strip()
+    if admin and not re.fullmatch(r"[1-9][0-9]{0,15}", admin):
+        raise SystemExit("TELEGRAM_ADMIN_ID phải là Telegram ID dạng số nguyên dương.")
+    admin_id = int(admin) if admin else None
     default_queue = Path(users_path).with_name("telegram_queue.sqlite3") if users_path else Path("bot-data/telegram_queue.sqlite3")
     queue_path = Path(os.getenv("TELEGRAM_QUEUE_DB") or default_queue)
     users = {}
@@ -336,7 +370,7 @@ def run_multiuser(token, users_path, self_service=False):
             users[user_id] = (client, WebKeyGate(client.session, url, key, user_id))
         print(f"Bot nhiều người đang chạy với {len(users)} hồ sơ.", flush=True)
         with requests.Session() as session:
-            poll_multiuser(session, token, users, inbox, url if self_service else None)
+            poll_multiuser(session, token, users, inbox, url if self_service else None, admin_id)
     except ValueError as err:
         raise SystemExit(str(err)) from None
     except (OSError, sqlite3.Error):
