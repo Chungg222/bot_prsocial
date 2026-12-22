@@ -1,5 +1,8 @@
 *
 !admin_panel.py
+!bot_menu.py
+!ig_engine.py
+!ig_worker.py
 !multiuser.py
 !prsocial.py
 !telegram_bot.py
