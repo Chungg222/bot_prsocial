@@ -136,23 +136,14 @@ Hàng đợi dùng SQLite trong `bot-data`. Giữ thư mục này khi cập nh�
 
 WebKey có giới hạn mặc định 300 lượt gọi API trong 15 phút trên mỗi IP. Bot lưu kết quả xác thực tối đa 60 giây cho từng người. Khi nhiều người hoạt động liên tục cùng lúc, giới hạn của WebKey có thể làm lệnh phải đợi đến lượt xác thực tiếp theo.
 
-## Nhận và xử lý nhiệm vụ
+## Tự động làm nhiệm vụ Instagram bằng Cookie & PR.SOCIAL API
 
-1. Gửi `/start` để xem lệnh. Gửi `/accounts` để xem tài khoản đã liên kết hoặc `/link tiktok ten_tai_khoan` để liên kết tài khoản.
-2. Gửi `/services tiktok` để xem mã dịch vụ, số nhiệm vụ và mức thưởng dự kiến. Dùng mã trong kết quả, ví dụ `/take 12 ten_tai_khoan`.
-3. Mở link bot gửi và thực hiện đúng thao tác trên tài khoản đã chọn. Sao chép lệnh `/done` trong phản hồi rồi gửi lại sau khi làm xong. Dùng `/skip` nếu muốn bỏ qua hoặc `/broken` khi link hỏng.
+Mở `/start` hoặc `/menu` để điều khiển trực tiếp qua nút bấm (**Bật Auto IG**, **Chạy 1 đơn**, **Đội hình IG**, **Cookie & Proxy**, **Cấu hình Auto**, **Dịch vụ & Acc PR**).
 
-PR.SOCIAL giữ mỗi nhiệm vụ trong 600 giây. Nếu bot báo giới hạn hoặc hết đơn, đợi hết thời gian hiển thị rồi gửi lại lệnh nhận nhiệm vụ. Một số nhiệm vụ Instagram cần PR.SOCIAL kiểm tra trước khi ghi nhận thưởng. Các lệnh xác nhận và trả nhiệm vụ dùng ID và tên tài khoản trong tin nhắn nên vẫn sử dụng được sau khi khởi động lại bot nếu nhiệm vụ còn hạn.
-
-### Hàng chờ & Auto Instagram bằng Cookie
-
-Mở `/start` hoặc `/menu`, chọn **Trung tâm Instagram** để bật/tắt Auto IG, nhập Cookie/Proxy, kiểm tra Cookie, xác minh tài khoản và chỉnh chế độ bằng nút bấm.
-
-- **Nhập tài khoản & Cookie**: Gửi file `.txt` UTF-8 (tối đa 64 KB) hoặc dán trực tiếp mỗi dòng `username|cookie|proxy` (proxy không bắt buộc) hoặc dùng `/ig_add`. Bot lưu cookie/proxy vào SQLite, tự xóa tin nhắn chứa cookie trong chat và liên kết lên PR.SOCIAL. Nếu chỉ gửi `username`, bot giữ cơ chế nhắc làm thủ công như cũ.
-- **Gắn Proxy**: Gửi danh sách `username|proxy` hoặc mỗi dòng một proxy (`ip:port`, `ip:port:user:pass`, `socks5://...`) qua chat, file `.txt`, hoặc `/ig_proxy` (dùng `username|clear` để xóa proxy).
-- **Chạy tự động**: Bấm **Bật Auto IG** (hoặc gửi `/ig_run [số_đơn]`) để chạy nền tự động nhận đơn Follow/Like từ PR.SOCIAL, thực thi bằng Cookie + Proxy (`ig_engine.py`), tự động xác minh tài khoản (`account_not_confirmed`), báo `/check` (hoặc `/cancel` khi 404, `/ignore` khi lỗi) và tạm dừng khi cookie hết hạn. Dùng `/ig_stop` để dừng và `/ig_auto_status` để xem tiến độ.
-- **Chạy từng đơn & kiểm tra**: `/ig_next` (tự động chạy nếu tài khoản đã lưu cookie), `/ig_check [username]`, `/ig_verify [username|all]` (tự động Like bài xác minh bằng cookie), `/ig_accounts`, `/ig_set <follow|like|mixed> <số_đơn> [nghỉ_giây]`, `/ig_delay <giây>`, `/ig_skip_account`, `/ig_remove <username|all>`.
-- **Trạng thái & hạn mức PR.SOCIAL**: `/ig_status [username]` xem trạng thái xác minh, `/ig_limits [username]` xem hạn mức Like/Follow theo giờ, ngày và thời gian chờ.
+1. **Nạp tài khoản & Cookie**: Dán trực tiếp hoặc gửi file `.txt` UTF-8 (tối đa 64 KB) theo dạng `username|cookie|proxy` (mỗi dòng 1 acc, proxy không bắt buộc). Bot tự xóa tin nhắn chứa cookie trong chat và tự liên kết tài khoản Instagram lên PR.SOCIAL.
+2. **Gắn Proxy**: Dán hoặc gửi file `.txt` dạng `username|proxy`, mỗi dòng 1 proxy (`ip:port`, `ip:port:user:pass`, `socks5://...`), hoặc `username|clear` để gỡ proxy.
+3. **Chạy tự động**: Bấm **Bật Auto IG** (hoặc gửi `/ig_run [số_đơn]`) để worker chạy nền nhận đơn Instagram Follow/Like từ PR.SOCIAL, tự thực thi qua `ig_engine.py` (`curl_cffi` trong Docker hoặc fallback `requests`), tự xử lý xác minh `account_not_confirmed`, tự báo `/check` · `/cancel` · `/ignore`, và hiển thị đếm ngược cooldown + lỗi gần nhất trong tiến độ.
+4. **Lệnh nhanh**: `/ig_run [số_đơn]`, `/ig_stop`, `/ig_auto_status`, `/ig_next`, `/ig_check [user]`, `/ig_verify [user|all]`, `/ig_accounts`, `/ig_set <follow|like|mixed> <đơn/lượt> [nghỉ_giây]`.
 
 Bot lưu hàng chờ, cookie/proxy Instagram và hồ sơ từng người trong SQLite (`bot-data/telegram_queue.sqlite3`). Giữ thư mục `bot-data` trên ổ lưu bền khi cập nhật container.
 

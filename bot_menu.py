@@ -28,6 +28,7 @@ MENU_PAGES = {
     "menu:home",
     "menu:instagram",
     "menu:ig_run_pick",
+    "menu:ig_auto_status",
     "menu:settings",
     "menu:import",
     "menu:proxy",
@@ -55,37 +56,39 @@ def is_editable_menu_action(action):
     return action in MENU_PAGES or action in {"menu:ig_stop", "menu:logout_confirm", "menu:ig_remove_confirm"} or action.startswith(_EDITABLE_PREFIXES)
 
 
+def _ig_primary_row(ig_running):
+    if ig_running:
+        return [button("📊 Tiến độ Auto", "menu:ig_auto_status"), button("⏹ Dừng Auto IG", "menu:ig_stop")]
+    return [button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("▶️ Chạy 1 đơn", "menu:next")]
+
+
 def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mode="mixed", quota=1, delay=15):
     home = [button("🏠 Menu chính", "menu:home")]
     instagram = [button("📷 Trung tâm IG", "menu:instagram")]
     if page == "menu:home":
         rows = (
             [
-                [button("📷 Trung tâm Instagram", "menu:instagram")],
-                [button("📋 Dịch vụ mở", "menu:services:all:1"), button("👤 Tài khoản PR", "menu:accounts:all:1")],
+                _ig_primary_row(ig_running),
+                [button("💎 Đội hình IG", "menu:ig_list:1"), button("📥 Cookie & Proxy", "menu:import")],
+                [button("⚙️ Cấu hình Auto", "menu:settings"), button("📊 Dịch vụ & Acc PR", "menu:ig_pr")],
             ]
             if activated
             else []
         )
         if self_service:
             label = "🔐 Hồ sơ & Bảo mật" if activated else "🔑 Kích hoạt ngay"
-            rows.append([button(label, "menu:profile")])
-        rows.append([button("📖 Hướng dẫn", "menu:help"), button("🪪 Telegram ID", "menu:id")])
+            rows.append([button(label, "menu:profile"), button("📖 Hướng dẫn", "menu:help")])
+        else:
+            rows.append([button("📖 Hướng dẫn", "menu:help"), button("🪪 Telegram ID", "menu:id")])
         if admin:
             rows.append([button("🛠 Quản trị viên", "menu:admin")])
         return rows
 
     if page == "menu:instagram":
-        primary = (
-            [button("📊 Tiến độ Auto", "menu:ig_auto_status"), button("⏹ Dừng Auto IG", "menu:ig_stop")]
-            if ig_running
-            else [button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("▶️ Chạy 1 đơn", "menu:next")]
-        )
         return [
-            primary,
-            [button("📥 Nhập Cookie", "menu:import"), button("🌐 Gắn Proxy", "menu:proxy")],
+            _ig_primary_row(ig_running),
             [button("💎 Đội hình IG", "menu:ig_list:1"), button("🔍 Check Cookie", "menu:ig_check")],
-            [button("⚙️ Cấu hình lượt", "menu:settings"), button("⏭ Đổi acc kế", "menu:skip_account")],
+            [button("📥 Cookie & Proxy", "menu:import"), button("⚙️ Cấu hình Auto", "menu:settings")],
             [button("🛡 Xác minh IG", "menu:ig_verify_all"), button("📊 Hạn mức & PR", "menu:ig_pr")],
             [button("🔄 Làm mới", "menu:instagram"), button("🏠 Menu chính", "menu:home")],
         ]
@@ -95,7 +98,7 @@ def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mod
             [button("♾ Chạy liên tục", "menu:ig_run:0")],
             [button("🎯 Chạy 10 đơn", "menu:ig_run:10"), button("🎯 Chạy 30 đơn", "menu:ig_run:30")],
             [button("🎯 Chạy 50 đơn", "menu:ig_run:50"), button("🎯 Chạy 100 đơn", "menu:ig_run:100")],
-            [button("⚙️ Đổi cấu hình", "menu:settings"), button("📷 Quay lại IG", "menu:instagram")],
+            [button("⚙️ Đổi cấu hình", "menu:settings"), button("🏠 Menu chính", "menu:home")],
         ]
 
     if page == "menu:settings":
@@ -104,7 +107,7 @@ def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mod
             [button(f"{'✅ ' if mode == key else ''}{lbl}", f"menu:mode:{key}") for key, lbl in mode_labels],
             [button(f"{'✅ ' if quota == c else ''}{c} đơn", f"menu:quota:{c}") for c in (1, 2, 3, 5, 10)],
             [button(f"{'✅ ' if delay == s else ''}⏱ {s}s", f"menu:delay:{s}") for s in (5, 10, 15, 30)],
-            [button("📷 Quay lại IG", "menu:instagram"), button("🏠 Menu chính", "menu:home")],
+            [button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("🏠 Menu chính", "menu:home")],
         ]
 
     if page == "menu:profile" and activated and self_service:
@@ -115,8 +118,8 @@ def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mod
 
     if activated and page in {"menu:import", "menu:proxy"}:
         return [
-            [button("💎 Xem đội hình IG", "menu:ig_list:1")],
-            [button("📷 Quay lại IG", "menu:instagram"), button("🏠 Menu chính", "menu:home")],
+            [button("💎 Xem đội hình IG", "menu:ig_list:1"), button("🔍 Check Cookie", "menu:ig_check")],
+            [button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("🏠 Menu chính", "menu:home")],
         ]
 
     if activated and page == "menu:help":
@@ -125,10 +128,20 @@ def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mod
     return [home]
 
 
+def ig_status_keyboard(ig_running):
+    rows = (
+        [[button("🔄 Làm mới tiến độ", "menu:ig_auto_status"), button("⏹ Dừng Auto IG", "menu:ig_stop")]]
+        if ig_running
+        else [[button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("▶️ Chạy 1 đơn", "menu:next")]]
+    )
+    rows.append([button("💎 Đội hình IG", "menu:ig_list:1"), button("🏠 Menu chính", "menu:home")])
+    return rows
+
+
 def ig_list_keyboard(page, total_pages, has_accounts):
     rows = [
         [button("🔍 Check Cookie", "menu:ig_check"), button("🛡 Xác minh tất cả", "menu:ig_verify_all")],
-        [button("📥 Nhập thêm", "menu:import"), button("🌐 Gắn Proxy", "menu:proxy")],
+        [button("📥 Nhập Cookie/Proxy", "menu:import"), button("⚙️ Cấu hình Auto", "menu:settings")],
     ]
     nav = []
     if page > 1:
@@ -139,7 +152,7 @@ def ig_list_keyboard(page, total_pages, has_accounts):
         rows.append(nav)
     if has_accounts:
         rows.append([button("🗑 Xóa toàn bộ IG", "menu:ig_remove_ask")])
-    rows.append([button("📷 Quay lại IG", "menu:instagram"), button("🏠 Menu chính", "menu:home")])
+    rows.append([button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("🏠 Menu chính", "menu:home")])
     return rows
 
 
@@ -150,13 +163,14 @@ def ig_remove_confirm_keyboard():
 def ig_pr_keyboard():
     return [
         [button("🛡 Tự động xác minh", "menu:ig_verify_all"), button("📋 Dịch vụ IG", "menu:services:instagram:1")],
-        [button("🔄 Cập nhật", "menu:ig_pr"), button("📷 Quay lại IG", "menu:instagram")],
+        [button("👤 Acc IG trên PR", "menu:accounts:instagram:1"), button("🔄 Cập nhật", "menu:ig_pr")],
+        [button("🏠 Menu chính", "menu:home")],
     ]
 
 
 def paged_list_keyboard(kind, platform, page, total_pages):
-    cur = platform or "all"
-    filters = [("Tất cả", "all"), ("IG", "instagram"), ("TikTok", "tiktok"), ("X", "twitter"), ("TG", "telegram")]
+    cur = platform or "instagram"
+    filters = [("IG", "instagram"), ("Tất cả", "all")]
     rows = [
         [
             button(f"{'• ' if cur == key else ''}{lbl}", f"menu:{kind}:{key}:1")

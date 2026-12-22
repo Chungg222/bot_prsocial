@@ -316,6 +316,7 @@ class InstagramWebClient:
         self._session_tokens: Dict[str, Any] = {}
         self._session_tokens_ts: float = 0.0
         self._uid_cache: Dict[str, str] = {}
+        self._ig_www_claim: str = "0"
         self.session = self._create_session()
 
     def _create_session(self) -> Any:
@@ -385,6 +386,11 @@ class InstagramWebClient:
         if not self.cookie:
             return
         try:
+            hdrs = getattr(resp, "headers", None)
+            if hdrs and hasattr(hdrs, "get"):
+                claim = hdrs.get("x-ig-set-www-claim") or hdrs.get("X-IG-Set-WWW-Claim")
+                if isinstance(claim, str) and claim.strip():
+                    self._ig_www_claim = claim.strip()
             rc = getattr(resp, "cookies", None)
             if not rc or not hasattr(rc, "items"):
                 return
@@ -401,6 +407,9 @@ class InstagramWebClient:
             "User-Agent": DEFAULT_UA,
             "Accept-Language": "vi,en-US;q=0.9,en;q=0.8",
             "Referer": referer,
+            "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+            "Sec-Ch-Ua-Mobile": "?0",
+            "Sec-Ch-Ua-Platform": '"Windows"',
             "Sec-Fetch-Site": "same-origin",
         }
         if not USING_CURL_CFFI:
@@ -418,6 +427,7 @@ class InstagramWebClient:
                 "x-csrftoken": csrftoken,
                 "x-fb-friendly-name": "usePolarisFollowMutation",
                 "x-ig-app-id": IG_APP_ID,
+                "x-ig-www-claim": self._ig_www_claim or "0",
             })
         elif mode == "web_api":
             h.update({
@@ -429,6 +439,7 @@ class InstagramWebClient:
                 "x-asbd-id": IG_ASBD_ID,
                 "x-csrftoken": csrftoken,
                 "x-ig-app-id": IG_APP_ID,
+                "x-ig-www-claim": self._ig_www_claim or "0",
                 "x-requested-with": "XMLHttpRequest",
             })
         else:
@@ -496,6 +507,9 @@ class InstagramWebClient:
             return {"ok": False, "not_found": True, "error": f"Tài khoản IG @{username} không tồn tại (404)."}
         if resp.status_code == 429:
             return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ (429)."}
+        if resp.status_code in (401, 403):
+            self._session_tokens = {}
+            return {"ok": False, "auth_expired": True, "error": f"Cookie Instagram bị từ chối (HTTP {resp.status_code})."}
         if resp.status_code != 200:
             return {"ok": False, "error": f"Instagram trả HTTP {resp.status_code} khi mở @{username}."}
 
@@ -532,6 +546,13 @@ class InstagramWebClient:
             or self._lookup_user_id_fast(username, profile_url)
         )
         if not target_user_id:
+            low_html = html_txt.lower()
+            if any(marker in low_html for marker in (
+                "sorry, this page isn't available",
+                "the link you followed may be broken",
+                "trang này hiện không khả dụng",
+            )):
+                return {"ok": False, "not_found": True, "error": f"Tài khoản IG @{username} không tồn tại hoặc đã bị khóa."}
             return {"ok": False, "error": f"Không lấy được user_id của @{username}."}
         self._uid_cache[username.lower()] = target_user_id
 
@@ -671,6 +692,13 @@ class InstagramWebClient:
             if "/accounts/login" in final_url or "/challenge" in final_url:
                 return "", "AUTH_EXPIRED"
             html_txt = resp.text or ""
+            low_html = html_txt.lower()
+            if any(marker in low_html for marker in (
+                "sorry, this page isn't available",
+                "the link you followed may be broken",
+                "trang này hiện không khả dụng",
+            )):
+                return "", "NOT_FOUND"
             m_csrf = re.search(r'"csrf_token":"([^"]+)"', html_txt)
             if m_csrf:
                 self.cookie = merge_cookie_headers(self.cookie, {"csrftoken": m_csrf.group(1)})
@@ -678,6 +706,7 @@ class InstagramWebClient:
                 r'"media_id":"(\d+)"',
                 r'instagram://media\?id=(\d+)',
                 r'"props":\{"media_id":"(\d+)"',
+                r'"id":"(\d{15,22})_\d+"',
                 r'"pk":"(\d{15,22})"',
             ):
                 m = re.search(pat, html_txt)
@@ -703,22 +732,29 @@ class InstagramWebClient:
 
         shortcode = extract_instagram_shortcode(url)
         media_id = shortcode_to_media_id(shortcode) if (shortcode and len(shortcode) <= 14) else ""
+        resolved_from_page = False
+        page_exists_200 = False
         if not media_id:
             media_id, err = self._resolve_media_id_from_page(url)
+            resolved_from_page = True
             if err == "NOT_FOUND":
                 return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
             if err == "AUTH_EXPIRED":
                 return {"ok": False, "auth_expired": True, "error": "Cookie Instagram hết hạn hoặc bị checkpoint."}
             if not media_id:
                 return {"ok": False, "error": err or f"Không tách được media_id từ '{url}'."}
+            page_exists_200 = True
 
         # Đảm bảo có csrftoken trước khi POST
         if not parse_cookie_header(self.cookie).get("csrftoken"):
-            _, err = self._resolve_media_id_from_page(url)
+            resolved_id, err = self._resolve_media_id_from_page(url)
+            resolved_from_page = True
             if err == "NOT_FOUND":
                 return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
             if err == "AUTH_EXPIRED":
                 return {"ok": False, "auth_expired": True, "error": "Cookie Instagram hết hạn."}
+            if resolved_id:
+                page_exists_200 = True
 
         resp = None
         for attempt in range(2):
@@ -734,19 +770,23 @@ class InstagramWebClient:
             except Exception as exc:
                 return {"ok": False, "error": f"Lỗi gửi Like IG: {exc}"}
 
-            if resp.status_code in (400, 403) and attempt == 0:
+            if attempt == 0 and (resp.status_code in (400, 403) or (resp.status_code == 404 and not resolved_from_page)):
                 resolved_id, err = self._resolve_media_id_from_page(url)
+                resolved_from_page = True
                 if err == "NOT_FOUND":
                     return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
                 if err == "AUTH_EXPIRED":
                     return {"ok": False, "auth_expired": True, "error": "Cookie Instagram hết hạn hoặc bị checkpoint."}
                 if resolved_id:
+                    page_exists_200 = True
                     media_id = resolved_id
                 continue
             break
 
         if resp.status_code == 404:
-            return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
+            if not page_exists_200:
+                return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
+            return {"ok": False, "error": f"Instagram Like API trả 404 dù trang bài viết tồn tại (media_id={media_id})."}
         if resp.status_code == 429:
             return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ Like (429)."}
         if resp.status_code in (401, 403):

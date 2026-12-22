@@ -194,7 +194,9 @@ class MultiUserTest(unittest.TestCase):
                 return user_menu(message, 42, worker, None, inbox, action, True, False)
 
             _, keyboard = menu("menu:home")
-            self.assertIn("menu:instagram", [button["callback_data"] for row in keyboard for button in row])
+            home_cbs = [button["callback_data"] for row in keyboard for button in row]
+            self.assertIn("menu:ig_run_pick", home_cbs)
+            self.assertIn("menu:next", home_cbs)
             _, keyboard = menu("menu:next")
             self.assertEqual(keyboard[0][0]["url"], "https://example.com/task")
             done = keyboard[1][0]["callback_data"]
@@ -718,8 +720,89 @@ class InstagramEngineTest(unittest.TestCase):
         ig.session.get.return_value = Mock(status_code=200, url="https://www.instagram.com/accounts/edit/", text="ok", cookies={})
         self.assertTrue(ig.verify_auth()["ok"])
 
+    def test_like_post_404_distinguishes_live_page_from_deleted_page(self):
+        ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
+        ig.session = Mock()
+        # Live page (HTTP 200 with media_id) + Like API 404 -> should NOT mark not_found=True
+        ig.session.post.return_value = Mock(status_code=404, text="not found", cookies={}, headers={})
+        ig.session.get.return_value = Mock(
+            status_code=200,
+            url="https://www.instagram.com/p/CGh4a0iRoEx/",
+            text='"media_id":"12345678901234567"',
+            cookies={},
+            headers={},
+        )
+        live_res = ig.like_post("https://www.instagram.com/p/CGh4a0iRoEx/")
+        self.assertFalse(live_res["ok"])
+        self.assertFalse(live_res.get("not_found", False))
+        self.assertIn("404", live_res["error"])
+
+        # Deleted page (HTTP 404 on post GET) -> MUST mark not_found=True
+        ig.session.get.return_value = Mock(
+            status_code=404,
+            url="https://www.instagram.com/p/MissingPost/",
+            text="Not Found",
+            cookies={},
+            headers={},
+        )
+        dead_res = ig.like_post("https://www.instagram.com/p/MissingPost/")
+        self.assertFalse(dead_res["ok"])
+        self.assertTrue(dead_res.get("not_found", False))
+
 
 class InteractiveMenuUXTest(unittest.TestCase):
+    def test_worker_does_not_count_broken_orders_toward_target_and_records_error(self):
+        client = Mock(spec=PRSocialClient)
+        client.get_services.return_value = {"services": [
+            {"service_id": 11, "platform": "instagram", "action": "follow", "available": 10, "delay": 1},
+        ]}
+        client.get_order.side_effect = [
+            {"response": {"id": 500, "url": "https://www.instagram.com/dead_acc/", "reward": 0.002, "retry_after": 1}},
+            {"response": {"id": 501, "url": "https://www.instagram.com/live_acc/", "reward": 0.002, "retry_after": 1}},
+        ]
+        client.check_order.return_value = {"ok": True, "status": "on_check", "reward": 0.002}
+        fake_ig = Mock()
+        fake_ig.cookie = "sessionid=s1; csrftoken=c1"
+        fake_ig.execute_action.side_effect = [
+            {"ok": False, "not_found": True, "error": "Tài khoản IG @dead_acc không tồn tại (404)."},
+            {"ok": True, "action": "follow", "target": "live_acc"},
+        ]
+
+        done_event = Event()
+        notifications = []
+
+        def notify(text):
+            notifications.append(text)
+            if "Kết thúc Auto IG" in text:
+                done_event.set()
+
+        manager = InstagramWorkerManager()
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [{"username": "ig_u1", "cookie": "sessionid=s1; csrftoken=c1", "proxy": ""}])
+                state = inbox.instagram_queue(42)
+                state["accounts"] = ["ig_u1"]
+                state["mode"] = "follow"
+                state["delay"] = 1
+                inbox.save_instagram_queue(42, state)
+
+                with patch("ig_worker.jitter_delay", return_value=0.05):
+                    reply_to(
+                        private_update(1, 42, "/ig_run 1")["message"],
+                        42, client, inbox=inbox,
+                        worker_manager=manager, notify=notify,
+                        ig_client_factory=lambda **_kw: fake_ig,
+                    )
+                    self.assertTrue(done_event.wait(5))
+
+                client.cancel_order.assert_called_once_with(500, "ig_u1")
+                client.check_order.assert_called_once_with(501, "ig_u1")
+                self.assertTrue(any("Đã xử lý: 1 đơn" in m and "hỏng: 1" in m for m in notifications))
+            finally:
+                manager.stop_all()
+                inbox.close()
+
     def test_interactive_settings_pagination_and_confirmations(self):
         client = Mock(spec=PRSocialClient)
         client.get_services.return_value = {"services": [
@@ -738,6 +821,19 @@ class InteractiveMenuUXTest(unittest.TestCase):
                 inbox.save_instagram_queue(42, state)
                 msg = private_update(1, 42, "/menu")["message"]
 
+                # Home menu has no non-IG clutter and includes direct Auto IG controls
+                home_text, home_kb = user_menu(msg, 42, client, None, inbox, "menu:home", True, False)
+                self.assertIn("Auto Instagram", home_text)
+                home_labels = [b["text"] for row in home_kb for b in row]
+                self.assertIn("🚀 Bật Auto IG", home_labels)
+
+                # Proxy .txt uploaded without caption auto-attaches cleanly
+                proxy_reply = reply_to(
+                    private_update(1, 42, "/ig_add")["message"] | {"ig_file": "f_px"},
+                    42, client, inbox=inbox, get_file=lambda _fid: "10.0.0.1:8080:u:p",
+                )
+                self.assertIn("tự nhận diện & cập nhật proxy", proxy_reply)
+
                 # Settings live checkmarks update
                 text, kb = user_menu(msg, 42, client, None, inbox, "menu:mode:follow", True, False)
                 self.assertIn("Follow", text)
@@ -747,11 +843,16 @@ class InteractiveMenuUXTest(unittest.TestCase):
                 self.assertIn("30 giây", text)
                 self.assertIn("✅ ⏱ 30s", [b["text"] for row in kb for b in row])
 
-                # Filtered services & IG roster & PR summary
+                # Filtered services exclude TikTok/X/TG/GitHub buttons and handle 'all' filter properly
                 svc_text, svc_kb = user_menu(msg, 42, client, None, inbox, "menu:services:instagram:1", True, False)
                 self.assertIn("IG Follow", svc_text)
                 self.assertNotIn("TT Follow", svc_text)
-                self.assertIn("• IG", [b["text"] for row in svc_kb for b in row])
+                svc_btn_labels = [b["text"] for row in svc_kb for b in row]
+                self.assertIn("• IG", svc_btn_labels)
+                self.assertFalse(any(k in lbl for lbl in svc_btn_labels for k in ("TikTok", "TG", "GitHub")))
+
+                all_svc_text, _ = user_menu(msg, 42, client, None, inbox, "menu:services:all:1", True, False)
+                self.assertIn("IG Follow", all_svc_text)
 
                 list_text, list_kb = user_menu(msg, 42, client, None, inbox, "menu:ig_list:1", True, False)
                 self.assertIn("@acc_one", list_text)

@@ -291,6 +291,9 @@ class _WorkerSession:
             "paused": {},
             "current_account": "",
             "last_event": "Đang khởi động...",
+            "last_error": "",
+            "cooldown_until": 0.0,
+            "cooldown_reason": "",
         }
         self.thread: Optional[threading.Thread] = None
 
@@ -317,13 +320,21 @@ class InstagramWorkerManager:
             paused_cnt = len(st["paused"])
             elapsed = format_duration(time.time() - worker.started_at)
             limit_txt = f"/{worker.max_orders}" if worker.max_orders > 0 else ""
-            return (
-                f"Auto IG đang chạy ({elapsed})\n"
-                f"• Đã xử lý: {st['completed']}{limit_txt} đơn (duyệt/kiểm tra: {st['on_check'] + st['approved']} · hỏng: {st['broken']} · bỏ qua: {st['failed']})\n"
-                f"• Thưởng dự kiến: ${st['reward']:.4f}\n"
-                f"• Acc tạm dừng: {paused_cnt}\n"
-                f"• Trạng thái gần nhất: {st['last_event']}"
-            )
+            rem = int(st.get("cooldown_until", 0.0) - time.time())
+            if rem > 0 and st.get("cooldown_reason"):
+                status_line = f"{st['cooldown_reason']} (còn {rem}s)"
+            else:
+                status_line = st["last_event"]
+            lines = [
+                f"Auto IG đang chạy ({elapsed})",
+                f"• Đã xử lý: {st['completed']}{limit_txt} đơn (duyệt/kiểm tra: {st['on_check'] + st['approved']} · hỏng: {st['broken']} · bỏ qua: {st['failed']})",
+                f"• Thưởng dự kiến: ${st['reward']:.4f}",
+                f"• Acc tạm dừng: {paused_cnt}",
+                f"• Trạng thái: {status_line}",
+            ]
+            if st.get("last_error"):
+                lines.append(f"• Lỗi gần nhất: {st['last_error']}")
+            return "\n".join(lines)
 
     def start(
         self,
@@ -413,7 +424,10 @@ class InstagramWorkerManager:
             chunk = usernames[start:start + 500]
             try:
                 res = worker_client.get_instagram_limits(usernames=chunk)
-                for row in res.get("accounts") or []:
+                rows = res.get("accounts") if isinstance(res, dict) else None
+                if not isinstance(rows, list):
+                    continue
+                for row in rows:
                     uname = (row.get("username") or "").strip().lower()
                     if not uname:
                         continue
@@ -546,13 +560,21 @@ class InstagramWorkerManager:
                 if picked is None:
                     sleep_sec = max(3.0, min(60.0, earliest_ready - now))
                     with worker.lock:
-                        worker.stats["last_event"] = f"Đang chờ nhịp/cooldown (~{int(sleep_sec)}s)"
+                        reason = worker.stats.get("cooldown_reason") or "Chờ nhịp/cooldown"
+                        worker.stats["cooldown_until"] = now + sleep_sec
+                        worker.stats["cooldown_reason"] = reason
+                        worker.stats["last_event"] = f"{reason} (~{int(sleep_sec)}s)"
                     worker.stop_event.wait(sleep_sec)
+                    with worker.lock:
+                        worker.stats["cooldown_until"] = 0.0
+                        worker.stats["cooldown_reason"] = ""
                     continue
 
                 account, action, service_id = picked
                 with worker.lock:
                     worker.stats["current_account"] = account
+                    worker.stats["cooldown_until"] = 0.0
+                    worker.stats["cooldown_reason"] = ""
                     worker.stats["last_event"] = f"Đang lấy đơn {action} cho @{account}"
 
                 try:
@@ -571,6 +593,8 @@ class InstagramWorkerManager:
                         c_res = auto_confirm_instagram_account(
                             worker_client, inbox, worker.user_id, account, ig_client=ig_cli
                         )
+                        if c_res.get("ok"):
+                            notify(f"🛡 {c_res['message']}")
                         if c_res.get("state") == "auth_expired":
                             paused_accounts[account] = "Cookie hết hạn khi xác minh"
                         elif c_res.get("state") == "rate_limited":
@@ -578,17 +602,26 @@ class InstagramWorkerManager:
                         else:
                             account_cooldowns[account] = time.time() + max(30, int(c_res.get("retry_after") or 60))
                         with worker.lock:
-                            worker.stats["last_event"] = f"Xác minh @{account}: {c_res.get('state')}"
+                            c_state = c_res.get("state") or "checking"
+                            worker.stats["cooldown_reason"] = f"Chờ xác minh @{account} ({c_state})"
+                            worker.stats["last_event"] = worker.stats["cooldown_reason"]
                         continue
                     if err.code in {"account_limit", "account_paused"}:
                         action_cooldowns[(account, action)] = time.time() + max(15, retry)
+                        with worker.lock:
+                            worker.stats["cooldown_reason"] = f"@{account} chạm hạn mức {action}"
                         continue
                     if err.code == "empty":
                         action_cooldowns[(account, action)] = time.time() + max(15, retry)
                         service_empty_until[action] = time.time() + min(30, max(5, retry // 2))
                         services_ts = 0.0
+                        with worker.lock:
+                            worker.stats["cooldown_reason"] = f"Tạm hết đơn IG ({action}) trên PR.SOCIAL"
                         continue
                     if err.code == "flood":
+                        with worker.lock:
+                            worker.stats["cooldown_until"] = time.time() + max(5, min(60, retry))
+                            worker.stats["cooldown_reason"] = "PR.SOCIAL báo giới hạn tần suất (flood)"
                         worker.stop_event.wait(max(5, min(60, retry)))
                         continue
                     if err.code in {"account_not_linked", "account_check_failed"}:
@@ -596,6 +629,8 @@ class InstagramWorkerManager:
                         continue
                     if err.code == "account_check_pending":
                         account_cooldowns[account] = time.time() + 120
+                        with worker.lock:
+                            worker.stats["cooldown_reason"] = f"Chờ PR.SOCIAL kiểm tra hồ sơ @{account}"
                         continue
                     if err.code == "service_id_invalid":
                         services_ts = 0.0
@@ -621,8 +656,8 @@ class InstagramWorkerManager:
                     continue
 
                 with worker.lock:
-                    worker.stats["completed"] += 1
                     if res.get("ok"):
+                        worker.stats["completed"] += 1
                         consec_fails[account] = 0
                         if res["outcome"] == "on_check":
                             worker.stats["on_check"] += 1
@@ -630,13 +665,18 @@ class InstagramWorkerManager:
                             worker.stats["approved"] += 1
                         worker.stats["reward"] += float(res.get("reward") or order.get("reward") or 0.0)
                         worker.stats["last_event"] = f"OK #{order['id']} ({action}) @ {account}"
+                        worker.stats["last_error"] = ""
                     elif res["outcome"] == "broken":
                         worker.stats["broken"] += 1
-                        worker.stats["last_event"] = f"Link hỏng #{order['id']} @ {account}"
+                        detail = str(res.get("error") or "404").strip()[:70]
+                        worker.stats["last_event"] = f"Link hỏng #{order['id']} ({action}) @ {account}"
+                        worker.stats["last_error"] = f"#{order['id']} ({action}) @{account}: {detail}"
                     else:
                         worker.stats["failed"] += 1
                         consec_fails[account] = consec_fails.get(account, 0) + 1
-                        worker.stats["last_event"] = f"Lỗi @{account}: {res.get('error', '')[:60]}"
+                        detail = str(res.get("error") or res["outcome"]).strip()[:70]
+                        worker.stats["last_event"] = f"Lỗi @{account}: {detail[:55]}"
+                        worker.stats["last_error"] = f"#{order['id']} ({action}) @{account}: {detail}"
                         if res["outcome"] == "auth_expired":
                             paused_accounts[account] = "Cookie hết hạn / checkpoint"
                             cli = ig_clients.pop(account, None)
@@ -660,22 +700,33 @@ class InstagramWorkerManager:
                         if cur_state["issued"] >= max(1, int(cur_state.get("quota") or 1)):
                             cur_accs.append(cur_accs.pop(0))
                             cur_state["issued"] = 0
-                    cur_state["next_action"] = "follow" if action == "like" else "like"
+                    if res.get("ok"):
+                        cur_state["next_action"] = "follow" if action == "like" else "like"
                     inbox.save_instagram_queue(worker.user_id, cur_state)
 
-                base_pace = max(
-                    int(cur_state.get("delay") or 15),
-                    int(order.get("retry_after") or services_delay.get(action, 15)),
-                )
-                account_cooldowns[account] = time.time() + jitter_delay(base_pace)
+                if res["outcome"] == "broken":
+                    account_cooldowns[account] = time.time() + 2.0
+                else:
+                    base_pace = max(
+                        int(cur_state.get("delay") or 15),
+                        int(order.get("retry_after") or services_delay.get(action, 15)),
+                    )
+                    account_cooldowns[account] = time.time() + jitter_delay(base_pace)
 
-                if completed_now > 0 and completed_now % 10 == 0:
+                if res.get("ok") and completed_now > 0 and completed_now % 10 == 0:
                     notify(self.status_text(worker.user_id))
 
                 # Nếu chỉ có 1 tài khoản đang hoạt động, chờ nhẹ trước vòng tiếp theo
                 if len(ordered) == 1 and (worker.max_orders == 0 or completed_now < worker.max_orders):
                     wait_next = max(1.0, account_cooldowns[account] - time.time())
+                    if wait_next > 2.5:
+                        with worker.lock:
+                            worker.stats["cooldown_until"] = time.time() + min(wait_next, 30.0)
+                            worker.stats["cooldown_reason"] = f"Nghỉ chống spam @{account}"
                     worker.stop_event.wait(min(wait_next, 30.0))
+                    with worker.lock:
+                        worker.stats["cooldown_until"] = 0.0
+                        worker.stats["cooldown_reason"] = ""
         except Exception as exc:
             stop_reason = f"Lỗi hệ thống worker: {exc}"
         finally:
