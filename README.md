@@ -57,7 +57,26 @@ Dừng phiên bot trên máy Windows trước khi chạy cùng token trên VPS. 
 
 Kiểm tra kết nối từ VPS bằng `curl -fsS "$WEBKEY_URL/api/health"` sau khi đặt `WEBKEY_URL` trong shell. Sau khi bot khởi động, gửi `/services` từ Telegram ID đã cấu hình để kiểm tra cả WebKey lẫn PR.SOCIAL.
 
-## Chạy nhiều người trên VPS
+## Chạy nhiều người tự kích hoạt trên Altare
+
+Trong Variables của app, đặt các biến dưới đây. Mỗi người tự nhập key WebKey và token PR.SOCIAL của mình trong chat riêng với bot. Nếu dùng Docker App, đặt **Data folder** thành `/data` để hồ sơ và hàng đợi còn sau khi triển khai lại. Với app GitHub đang chạy thử, có thể bỏ `TELEGRAM_QUEUE_DB` để dùng đường dẫn mặc định trong thư mục app.
+
+```dotenv
+TELEGRAM_BOT_TOKEN=<token do BotFather cấp>
+WEBKEY_URL=https://cetustech-webkey.go.altare.global
+TELEGRAM_SELF_SERVICE=1
+TELEGRAM_QUEUE_DB=/data/telegram_queue.sqlite3
+```
+
+Đường dẫn SQLite mặc định là `bot-data/telegram_queue.sqlite3`. Giữ file SQLite trong một thư mục lưu bền chỉ tài khoản chạy bot truy cập được. File này lưu token PR.SOCIAL và key WebKey của từng người để bot dùng lại sau khi khởi động. Khi chuyển từ `TELEGRAM_USERS_FILE` sang chế độ tự kích hoạt, người dùng gửi `/activate` để tạo hồ sơ trong SQLite.
+
+1. Người dùng mở chat riêng với bot và gửi `/start`.
+2. Gửi `/activate <key_WebKey> <token_PR_SOCIAL>`. Bot kiểm tra cả hai trước khi lưu và gắn hồ sơ với Telegram ID người gửi.
+3. Gửi `/services` để kiểm tra. Có thể gửi lại `/activate` để đổi thông tin, hoặc `/logout` để gỡ hồ sơ khỏi bot.
+
+Telegram nhận tin nhắn kích hoạt như tin nhắn chat thông thường. Bot gửi yêu cầu xóa tin nhắn đó, không lặp lại thông tin xác thực trong phản hồi và tránh ghi nội dung `/activate` vào hàng đợi SQLite. Nếu bot báo xóa chưa thành công, người dùng hãy xóa tin nhắn trong Telegram. [Quyền xóa tin nhắn của bot](https://core.telegram.org/bots/api#deletemessage)
+
+## Chạy nhiều người bằng hồ sơ do quản trị viên nhập
 
 Mỗi người gửi `/id` trong chat riêng. Quản trị viên tạo hồ sơ theo Telegram ID và nhập key WebKey cùng token PR.SOCIAL của người đó trực tiếp trên VPS. Bot từ chối cấu hình dùng chung token PR.SOCIAL giữa hai ID. Mỗi lần xác nhận, PR.SOCIAL đối chiếu mã đơn, tài khoản đã nhận đơn và token của người gửi lệnh.
 

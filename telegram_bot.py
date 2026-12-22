@@ -13,7 +13,7 @@ import requests
 
 from multiuser import UpdateQueue, load_users
 from prsocial import PRSocialAPIError, PRSocialClient, load_config
-from webkey import WebKeyGate
+from webkey import WebKeyGate, verify_endpoint
 
 
 HELP = """PR.SOCIAL · nhận từng nhiệm vụ
@@ -50,6 +50,10 @@ PR_ERRORS = {
 }
 
 PAGE_SIZE = 12
+ACTIVATION_HELP = (
+    "Gửi /activate <key_WebKey> <token_PR_SOCIAL> trong chat riêng để kích hoạt hoặc đổi thông tin. "
+    "Bot sẽ xóa tin nhắn chứa key và token sau khi nhận. Gửi /logout để gỡ thông tin đã lưu."
+)
 
 
 def positive_id(text):
@@ -227,13 +231,70 @@ def poll(session, token, owner_id, client, webkey=None):
             offset = update["update_id"] + 1
 
 
-def process_users(inbox, token, users):
+def activate_user(inbox, users, user_id, credentials, url):
+    if credentials is None:
+        return "Lệnh kích hoạt bị gián đoạn khi bot khởi động lại. Hãy gửi lại lệnh /activate."
+    args = credentials.split()
+    if len(args) != 2:
+        return ACTIVATION_HELP
+    key, api_token = args
+    if not re.fullmatch(r"[A-Z0-9-]{4,64}", key.upper()) or not re.fullmatch(r"prsa_[A-Za-z0-9_-]{1,250}", api_token):
+        return "Định dạng key hoặc token không hợp lệ. Dùng /activate <key_WebKey> <token_PR_SOCIAL>."
+    if not inbox.token_available(user_id, api_token):
+        return "Token PR.SOCIAL đã liên kết với Telegram ID khác."
+
+    client = PRSocialClient(api_token, timeout=10)
+    saved = False
+    try:
+        webkey = WebKeyGate(client.session, url, key, user_id)
+        if not isinstance(client.get_services().get("services"), list):
+            return "Chưa xác thực được token PR.SOCIAL. Hãy thử lại sau."
+        denial = webkey.denial()
+        if denial is not None:
+            return denial
+        inbox.save_profile(user_id, api_token, key)
+        previous = users.get(user_id)
+        users[user_id] = (client, webkey)
+        saved = True
+        if previous:
+            previous[0].session.close()
+        return "Đã kích hoạt hồ sơ Telegram của bạn. Gửi /services để bắt đầu."
+    except PRSocialAPIError as err:
+        return PR_ERRORS.get(err.code, "Chưa xác thực được token PR.SOCIAL. Hãy thử lại sau.")
+    except sqlite3.IntegrityError:
+        return "Token PR.SOCIAL đã liên kết với Telegram ID khác."
+    finally:
+        if not saved:
+            client.session.close()
+
+
+def process_users(inbox, token, users, self_service_url=None):
     with requests.Session() as session:
         while (job := inbox.take()) is not None:
             update_id, user_id, message = job
             client, webkey = users.get(user_id, (None, None))
             try:
-                reply = reply_to(message, user_id if client is not None else None, client, webkey)
+                command = message["text"].split(maxsplit=1)[0].split("@", 1)[0].lower()
+                if self_service_url and command == "/activate":
+                    try:
+                        deleted = telegram(session, token, "deleteMessage", chat_id=user_id,
+                                           message_id=message.get("message_id"))
+                    except TelegramError:
+                        deleted = False
+                    reply = activate_user(inbox, users, user_id, message.pop("activation", None), self_service_url)
+                    if not deleted:
+                        reply += " Bạn hãy xóa tin nhắn kích hoạt trong chat."
+                elif self_service_url and command == "/logout":
+                    inbox.delete_profile(user_id)
+                    if users.pop(user_id, None) is not None:
+                        client.session.close()
+                    reply = "Đã gỡ thông tin xác thực của bạn khỏi bot."
+                elif self_service_url and client is None and command != "/id":
+                    reply = ACTIVATION_HELP
+                else:
+                    reply = reply_to(message, user_id if client is not None else None, client, webkey)
+                    if self_service_url and command in {"/start", "/help"}:
+                        reply += "\n\n" + ACTIVATION_HELP
                 send_reply(session, token, message, reply)
             except Exception:
                 print(f"Lỗi xử lý cập nhật Telegram #{update_id}.", flush=True)
@@ -242,9 +303,9 @@ def process_users(inbox, token, users):
                 inbox.finish(update_id, user_id)
 
 
-def poll_multiuser(session, token, users, inbox):
+def poll_multiuser(session, token, users, inbox, self_service_url=None):
     with ThreadPoolExecutor(max_workers=4) as workers:
-        running = [workers.submit(process_users, inbox, token, users) for _ in range(4)]
+        running = [workers.submit(process_users, inbox, token, users, self_service_url) for _ in range(4)]
         try:
             while True:
                 for worker in running:
@@ -254,30 +315,35 @@ def poll_multiuser(session, token, users, inbox):
                 if not limit:
                     time.sleep(1)
                     continue
-                inbox.add(get_updates(session, token, inbox.offset(), limit), users)
+                inbox.add(get_updates(session, token, inbox.offset(), limit), users, bool(self_service_url))
         finally:
             inbox.stop()
 
 
-def run_multiuser(token, users_path):
+def run_multiuser(token, users_path, self_service=False):
     url = os.getenv("WEBKEY_URL", "").strip()
-    queue_path = os.getenv("TELEGRAM_QUEUE_DB") or Path(users_path).with_name("telegram_queue.sqlite3")
+    default_queue = Path(users_path).with_name("telegram_queue.sqlite3") if users_path else Path("bot-data/telegram_queue.sqlite3")
+    queue_path = Path(os.getenv("TELEGRAM_QUEUE_DB") or default_queue)
     users = {}
+    inbox = None
     try:
-        for user_id, (api_token, key) in load_users(users_path).items():
+        verify_endpoint(url)
+        queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        inbox = UpdateQueue(queue_path)
+        profiles = inbox.profiles() if self_service else load_users(users_path)
+        for user_id, (api_token, key) in profiles.items():
             client = PRSocialClient(api_token)
             users[user_id] = (client, WebKeyGate(client.session, url, key, user_id))
-        inbox = UpdateQueue(queue_path)
+        print(f"Bot nhiều người đang chạy với {len(users)} hồ sơ.", flush=True)
+        with requests.Session() as session:
+            poll_multiuser(session, token, users, inbox, url if self_service else None)
     except ValueError as err:
         raise SystemExit(str(err)) from None
     except (OSError, sqlite3.Error):
         raise SystemExit("Kiểm tra file cấu hình người dùng và đường dẫn SQLite của bot.") from None
-    try:
-        print(f"Bot nhiều người đang chạy với {len(users)} hồ sơ.", flush=True)
-        with requests.Session() as session:
-            poll_multiuser(session, token, users, inbox)
     finally:
-        inbox.close()
+        if inbox is not None:
+            inbox.close()
         for client, _ in users.values():
             client.session.close()
 
@@ -287,6 +353,9 @@ def main():
     if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
         raise SystemExit("Hãy đặt TELEGRAM_BOT_TOKEN bằng token do BotFather cấp.")
     users_path = os.getenv("TELEGRAM_USERS_FILE", "").strip()
+    if os.getenv("TELEGRAM_SELF_SERVICE") == "1":
+        run_multiuser(token, None, self_service=True)
+        return
     if users_path:
         run_multiuser(token, users_path)
         return

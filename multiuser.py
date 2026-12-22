@@ -45,6 +45,7 @@ class UpdateQueue:
         os.close(fd)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.executescript("""
+            PRAGMA secure_delete = ON;
             CREATE TABLE IF NOT EXISTS pending (
                 update_id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -53,10 +54,34 @@ class UpdateQueue:
             CREATE TABLE IF NOT EXISTS telegram_offset (
                 id INTEGER PRIMARY KEY, next_id INTEGER NOT NULL, received_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS profiles (
+                user_id INTEGER PRIMARY KEY, api_token TEXT NOT NULL UNIQUE, webkey TEXT NOT NULL
+            );
         """)
         self.condition = Condition()
         self.running_users = set()
+        self.activations = {}
         self.stopping = False
+
+    def profiles(self):
+        with self.condition:
+            return {user_id: (token, key) for user_id, token, key in
+                    self.db.execute("SELECT user_id, api_token, webkey FROM profiles")}
+
+    def token_available(self, user_id, token):
+        with self.condition:
+            return self.db.execute("SELECT 1 FROM profiles WHERE api_token = ? AND user_id <> ?",
+                                   (token, user_id)).fetchone() is None
+
+    def save_profile(self, user_id, token, key):
+        with self.condition, self.db:
+            self.db.execute("""INSERT INTO profiles VALUES (?, ?, ?)
+                               ON CONFLICT(user_id) DO UPDATE SET api_token = excluded.api_token,
+                               webkey = excluded.webkey""", (user_id, token, key))
+
+    def delete_profile(self, user_id):
+        with self.condition, self.db:
+            self.db.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
 
     def offset(self):
         with self.condition:
@@ -68,7 +93,7 @@ class UpdateQueue:
         with self.condition:
             return min(100, max(0, 400 - self.db.execute("SELECT COUNT(*) FROM pending").fetchone()[0]))
 
-    def add(self, updates, users):
+    def add(self, updates, users, self_service=False):
         if not updates:
             return
         with self.condition, self.db:
@@ -80,12 +105,20 @@ class UpdateQueue:
                 if (chat.get("type") != "private" or user_id is None or chat.get("id") != user_id
                         or not parts or not parts[0].startswith("/")):
                     continue
-                if user_id not in users and parts[0].split("@", 1)[0].lower() != "/id":
+                command = parts[0].split("@", 1)[0].lower()
+                if not self_service and user_id not in users and command != "/id":
+                    continue
+                activation = command == "/activate"
+                if activation and not self_service:
                     continue
                 command_message = {"chat": {"type": "private", "id": user_id},
-                                   "from": {"id": user_id}, "text": message["text"]}
-                self.db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?)",
-                                (update["update_id"], user_id, json.dumps(command_message)))
+                                   "from": {"id": user_id}, "text": "/activate" if activation else message["text"]}
+                if activation:
+                    command_message["message_id"] = message.get("message_id")
+                inserted = self.db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?)",
+                                           (update["update_id"], user_id, json.dumps(command_message)))
+                if activation and inserted.rowcount:
+                    self.activations[update["update_id"]] = parts[1] if len(parts) == 2 else ""
             self.db.execute("INSERT OR REPLACE INTO telegram_offset VALUES (1, ?, ?)",
                             (max(item["update_id"] for item in updates) + 1, int(time.time())))
             self.condition.notify_all()
@@ -97,7 +130,10 @@ class UpdateQueue:
                 for update_id, user_id, message in rows:
                     if user_id not in self.running_users:
                         self.running_users.add(user_id)
-                        return update_id, user_id, json.loads(message)
+                        message = json.loads(message)
+                        if update_id in self.activations:
+                            message["activation"] = self.activations.pop(update_id)
+                        return update_id, user_id, message
                 self.condition.wait()
         return None
 

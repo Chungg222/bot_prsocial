@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from multiuser import UpdateQueue, load_users
 from prsocial import PRSocialAPIError, PRSocialClient
-from telegram_bot import poll, process_users, reply_to
+from telegram_bot import activate_user, poll, process_users, reply_to
 from webkey import WebKeyGate
 
 
@@ -123,6 +123,62 @@ def private_update(update_id, user_id, text):
 
 
 class MultiUserTest(unittest.TestCase):
+    @patch("telegram_bot.send_reply")
+    @patch("telegram_bot.telegram", return_value=True)
+    @patch("telegram_bot.WebKeyGate")
+    @patch("telegram_bot.PRSocialClient")
+    def test_self_service_deletes_message_and_activates_own_profile(self, pr, webkey, telegram, send):
+        pr.return_value.get_services.return_value = {"services": []}
+        webkey.return_value.denial.return_value = None
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            users = {}
+            update = private_update(1, 42, "/activate PLUS-SPECIFIC prsa_activation_test")
+            update["message"]["message_id"] = 17
+            inbox.add([update], users, self_service=True)
+            self.assertNotIn(b"prsa_activation_test", path.read_bytes())
+            self.assertNotIn(b"PLUS-SPECIFIC", path.read_bytes())
+            self.assertEqual(inbox.profiles(), {})
+
+            send.side_effect = lambda *args: inbox.stop()
+            process_users(inbox, "123:test", users, "https://webkey.example")
+            telegram.assert_called_once()
+            self.assertEqual(telegram.call_args.args[2], "deleteMessage")
+            self.assertEqual(telegram.call_args.kwargs, {"chat_id": 42, "message_id": 17})
+            self.assertIn("Đã kích hoạt", send.call_args.args[3])
+            self.assertNotIn("prsa_activation_test", repr(send.call_args))
+            self.assertEqual(inbox.profiles(), {42: ("prsa_activation_test", "PLUS-SPECIFIC")})
+            self.assertIn("Telegram ID khác", activate_user(inbox, users, 43, "PLUS-OTHER prsa_activation_test",
+                                                            "https://webkey.example"))
+            pr.assert_called_once()
+            inbox.close()
+
+            inbox = UpdateQueue(path)
+            inbox.add([private_update(2, 42, "/logout")], users, self_service=True)
+            send.side_effect = lambda *args: inbox.stop()
+            process_users(inbox, "123:test", users, "https://webkey.example")
+            self.assertEqual(inbox.profiles(), {})
+            self.assertEqual(users, {})
+            inbox.close()
+
+    @patch("telegram_bot.WebKeyGate")
+    @patch("telegram_bot.PRSocialClient")
+    def test_activation_keeps_previous_credentials_on_denial(self, pr, webkey):
+        pr.return_value.get_services.return_value = {"services": []}
+        webkey.return_value.denial.return_value = "Key WebKey đã bị thu hồi."
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            inbox.save_profile(42, "prsa_previous", "KEY-OLD")
+            previous = (Mock(), Mock())
+            users = {42: previous}
+            result = activate_user(inbox, users, 42, "KEY-NEW prsa_new", "https://webkey.example")
+            self.assertIn("thu hồi", result)
+            self.assertIs(users[42], previous)
+            self.assertEqual(inbox.profiles(), {42: ("prsa_previous", "KEY-OLD")})
+            pr.return_value.session.close.assert_called_once()
+            inbox.close()
+
     def test_rejects_shared_prsocial_token(self):
         with TemporaryDirectory() as directory:
             config = Path(directory) / "users.json"

@@ -16,16 +16,20 @@ DENIED = {
 }
 
 
+def verify_endpoint(url):
+    origin = urlsplit(url)
+    if (origin.scheme != "https" or not origin.hostname or origin.username is not None
+            or origin.path not in {"", "/"} or origin.query or origin.fragment):
+        raise ValueError("WEBKEY_URL phải là địa chỉ gốc HTTPS của WebKey.")
+    return origin.geturl().rstrip("/") + "/api/verify"
+
+
 class WebKeyGate:
     def __init__(self, session, url, key, owner_id):
-        origin = urlsplit(url)
-        if (origin.scheme != "https" or not origin.hostname or origin.username is not None
-                or origin.path not in {"", "/"} or origin.query or origin.fragment):
-            raise ValueError("WEBKEY_URL phải là địa chỉ gốc HTTPS của WebKey.")
+        self.url = verify_endpoint(url)
         if not re.fullmatch(r"[A-Z0-9-]{4,64}", key.upper()):
             raise ValueError("WEBKEY_LICENSE_KEY không đúng định dạng WebKey.")
         self.session = session
-        self.url = origin.geturl().rstrip("/") + "/api/verify"
         self.payload = {"key": key.upper(), "deviceId": f"prsocial-telegram-{owner_id}",
                         "deviceName": "Bot Telegram PR.SOCIAL", "product": "prsocial-telegram-bot"}
         self.next_check = 0
