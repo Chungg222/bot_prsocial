@@ -6,9 +6,11 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
+from ig_engine import InstagramWebClient, normalize_proxy_url
+from ig_worker import InstagramWorkerManager
 from multiuser import UpdateQueue, load_users
 from prsocial import PRSocialAPIError, PRSocialClient
-from telegram_bot import activate_user, main, poll, process_users, reply_to
+from telegram_bot import activate_user, main, poll, process_users, reply_to, user_menu
 from webkey import WebKeyGate
 
 
@@ -124,6 +126,195 @@ def private_update(update_id, user_id, text):
 
 
 class MultiUserTest(unittest.TestCase):
+    def test_instagram_status_and_limits_use_official_client_methods(self):
+        client = Mock(spec=PRSocialClient)
+        client.confirm_instagram_accounts.return_value = {"accounts": [{"state": "checking", "retry_after": 60}]}
+        client.get_instagram_limits.return_value = {"accounts": [{"like": {
+            "hour": {"used": 1, "cap": 5}, "day": {"used": 2, "cap": 10}, "wait": 25,
+        }}]}
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            status = private_update(1, 42, "/ig_status @sample_account")["message"]
+            limits = private_update(2, 42, "/ig_limits @sample_account")["message"]
+            self.assertIn("60 giây", reply_to(status, 42, client, inbox=inbox))
+            self.assertIn("giờ 1/5 · ngày 2/10 · chờ 25 giây", reply_to(limits, 42, client, inbox=inbox))
+            client.confirm_instagram_accounts.assert_called_once_with(usernames=["sample_account"])
+            client.get_instagram_limits.assert_called_once_with(usernames=["sample_account"])
+            inbox.close()
+
+    def test_instagram_verify_requests_public_post_and_reports_unlinked(self):
+        client = Mock(spec=PRSocialClient)
+        client.confirm_instagram_accounts.side_effect = [
+            {"accounts": [{"state": "waiting", "post_url": "https://www.instagram.com/p/fixture/",
+                            "until": "2026-12-22T09:00:00Z"}]},
+            {"accounts": [], "not_linked": ["other"]},
+        ]
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                message = private_update(1, 42, "/ig_verify @sample")["message"]
+                reply = reply_to(message, 42, client, inbox=inbox)
+                self.assertIn("https://www.instagram.com/p/fixture/", reply)
+                self.assertIn("2026-12-22T09:00:00Z", reply)
+                client.confirm_instagram_accounts.assert_called_once_with(usernames=["sample"], post=True)
+                message["text"] = "/ig_verify other"
+                self.assertIn("/link instagram other", reply_to(message, 42, client, inbox=inbox))
+            finally:
+                inbox.close()
+
+    def test_instagram_credentials_are_not_persisted_in_pending_updates(self):
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                source = ["/link instagram sessionid=fixture-value", "/ig_proxy sample http://u:proxy-secret@1.2.3.4:8080"]
+                inbox.add([private_update(i, 42, text) for i, text in enumerate(source, 1)], {42})
+                stored = inbox.db.execute("SELECT message FROM pending ORDER BY update_id").fetchall()
+                self.assertEqual(len(stored), len(source))
+                self.assertIn("/ig_reject_credentials", stored[0][0])
+                self.assertNotIn("fixture-value", str(stored))
+                self.assertNotIn("proxy-secret", str(stored))
+            finally:
+                inbox.close()
+
+    def test_instagram_menu_buttons_only_act_on_current_assignment(self):
+        worker = Mock(spec=PRSocialClient)
+        worker.get_services.return_value = {"services": [
+            {"platform": "instagram", "action": "like", "service_id": 2, "available": 3},
+        ]}
+        worker.get_order.return_value = {"response": {"id": 8, "url": "https://example.com/task"}}
+        worker.check_order.return_value = {"ok": True, "status": "on_check"}
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            state = inbox.instagram_queue(42)
+            state["accounts"] = ["sample_account"]
+            inbox.save_instagram_queue(42, state)
+            message = private_update(1, 42, "/menu")["message"]
+
+            def menu(action):
+                return user_menu(message, 42, worker, None, inbox, action, True, False)
+
+            _, keyboard = menu("menu:home")
+            self.assertIn("menu:instagram", [button["callback_data"] for row in keyboard for button in row])
+            _, keyboard = menu("menu:next")
+            self.assertEqual(keyboard[0][0]["url"], "https://example.com/task")
+            done = keyboard[1][0]["callback_data"]
+            worker.get_order.assert_called_once_with(2, "sample_account")
+            self.assertIn("đang được PR.SOCIAL kiểm tra", menu(done)[0])
+            self.assertIn("không còn được giữ", menu(done)[0])
+            worker.check_order.assert_called_once_with(8, "sample_account")
+            inbox.close()
+
+    def test_user_menu_callback_requires_matching_private_chat(self):
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            updates = [{"update_id": update_id, "callback_query": {
+                "id": str(update_id), "from": {"id": 42}, "data": "menu:instagram",
+                "message": {"message_id": 11, "chat": {"id": chat_id, "type": "private"}},
+            }} for update_id, chat_id in ((1, 43), (2, 42))]
+            inbox.add(updates, {42})
+            update_id, user_id, message = inbox.take()
+            self.assertEqual((update_id, user_id, message["menu_callback"]["data"]), (2, 42, "menu:instagram"))
+            inbox.close()
+
+    def test_instagram_queue_rotates_after_quota_and_holds_one_order(self):
+        worker = Mock(spec=PRSocialClient)
+        worker.get_services.return_value = {"services": [
+            {"platform": "instagram", "action": "follow", "service_id": 1, "available": 1},
+            {"platform": "instagram", "action": "like", "service_id": 2, "available": 1},
+        ]}
+        worker.get_order.side_effect = [
+            {"response": {"id": number, "url": "https://example.com/task"}}
+            for number in range(1, 6)
+        ]
+        worker.check_order.return_value = {"ok": True, "status": "on_check"}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            inbox.add([private_update(1, 42, "@First\nsecond\nfirst")], {42})
+            job = inbox.take()
+            self.assertIn("Đã thêm 2", reply_to(job[2], 42, worker, inbox=inbox))
+            inbox.finish(*job[:2])
+
+            def reply(text):
+                return reply_to(private_update(1, 42, text)["message"], 42, worker, inbox=inbox)
+
+            reply("/ig_set mixed 2")
+            self.assertIn("#1", reply("/ig_next"))
+            self.assertIn("đang giữ", reply("/ig_next"))
+            worker.get_order.assert_called_once_with(2, "first")
+            inbox.close()
+            inbox = UpdateQueue(path)
+            self.assertIn("đang giữ", reply("/ig_next"))
+            for number, account in [(1, "first"), (2, "first"), (3, "second"), (4, "second")]:
+                self.assertIn("đang được PR.SOCIAL kiểm tra", reply(f"/done {number} {account}"))
+                self.assertIn(f"#{number + 1}", reply("/ig_next"))
+            self.assertEqual([call.args for call in worker.get_order.call_args_list],
+                             [(2, "first"), (1, "first"), (2, "second"), (1, "second"), (2, "first")])
+            self.assertEqual(inbox.instagram_queue(43)["accounts"], [])
+            inbox.close()
+
+    def test_instagram_tym_alias_keeps_custom_quota_and_selects_like_only(self):
+        worker = Mock(spec=PRSocialClient)
+        worker.get_services.return_value = {"services": [
+            {"platform": "instagram", "action": "follow", "service_id": 1, "available": 3},
+            {"platform": "instagram", "action": "like", "service_id": 2, "available": 3},
+        ]}
+        worker.get_order.return_value = {"response": {"id": 9, "url": "https://example.com/task"}}
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                user_id = 42
+                state = inbox.instagram_queue(user_id)
+                state["accounts"] = ["sample_account"]
+                inbox.save_instagram_queue(user_id, state)
+                message = private_update(1, user_id, "/ig_set tym 7")["message"]
+                self.assertIn("7 nhiệm vụ", reply_to(message, user_id, worker, inbox=inbox))
+                reply_to(dict(message, text="/ig_next"), user_id, worker, inbox=inbox)
+                worker.get_order.assert_called_once_with(2, "sample_account")
+                state = inbox.instagram_queue(user_id)
+                self.assertEqual((state["mode"], state["quota"], state["issued"]), ("like", 7, 1))
+            finally:
+                inbox.close()
+
+    def test_instagram_file_and_cookie_ingestion_do_not_persist_cookies_in_pending(self):
+        worker = Mock(spec=PRSocialClient)
+        worker.add_accounts_chunked.return_value = [{"added": 1, "reactivated": 0, "already_yours": 0}]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            document = private_update(2, 42, "")
+            document["message"]["document"] = {"file_id": "txt-file", "file_name": "list.txt"}
+            inbox.add([private_update(1, 42, "/ig_add user|private-cookie|some-proxy"), document], {42})
+            self.assertNotIn(b"private-cookie", path.read_bytes())
+            invalid = inbox.take()
+            self.assertIn("Cookie", reply_to(invalid[2], 42, worker, inbox=inbox))
+            inbox.finish(*invalid[:2])
+            job = inbox.take()
+            get_file = Mock(return_value="user|sessionid=abc; csrftoken=def|1.2.3.4:8080:pxu:pxp")
+            reply = reply_to(job[2], 42, worker, inbox=inbox, get_file=get_file)
+            self.assertIn("Đã lưu 1 cookie Instagram (1 kèm proxy)", reply)
+            self.assertNotIn("sessionid=abc", reply)
+            self.assertNotIn("pxp", reply)
+            get_file.assert_called_once_with("txt-file")
+            worker.add_accounts_chunked.assert_called_once_with("instagram", ["user"])
+            saved = inbox.get_instagram_account(42, "user")
+            self.assertEqual(saved["proxy"], "http://pxu:pxp@1.2.3.4:8080")
+            inbox.close()
+
+    @patch("telegram_bot.poll_multiuser")
+    def test_single_owner_uses_instagram_queue(self, poll_multiuser):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            env = {"TELEGRAM_BOT_TOKEN": "123:fixture", "TELEGRAM_OWNER_ID": "42",
+                   "PR_SOCIAL_API_TOKEN": "prsa_fixture", "TELEGRAM_QUEUE_DB": str(path)}
+            with patch.dict(os.environ, env, clear=True):
+                main()
+            self.assertTrue(path.is_file())
+            poll_multiuser.assert_called_once()
+            _, token, profiles, _ = poll_multiuser.call_args.args
+            self.assertEqual(token, "123:fixture")
+            self.assertEqual(set(profiles), {42})
+
     @patch("telegram_bot.run_multiuser")
     def test_admin_config_defaults_to_self_service(self, multiuser):
         env = {"TELEGRAM_BOT_TOKEN": "123:fixture", "TELEGRAM_ADMIN_ID": "42",
@@ -324,6 +515,278 @@ class MultiUserTest(unittest.TestCase):
         replies = {call.args[2]["chat"]["id"]: call.args[3] for call in send.call_args_list}
         self.assertIn("/done 99 @same", replies[42])
         self.assertIn("/done 100 @same", replies[43])
+
+
+class InstagramCookieWorkerTest(unittest.TestCase):
+    def test_ig_add_proxy_list_and_check_cookie(self):
+        client = Mock(spec=PRSocialClient)
+        client.add_accounts_chunked.return_value = [{"added": 2, "reactivated": 0, "already_yours": 0}]
+        fake_ig = Mock(spec=InstagramWebClient)
+        fake_ig.cookie = "sessionid=s1; csrftoken=c1_new"
+        fake_ig.verify_auth.return_value = {"ok": True, "detail": "Cookie hợp lệ (ds_user_id: 123)."}
+
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                updates = [
+                    private_update(1, 42, "acc_one|sessionid=s1; csrftoken=c1\nacc_two|sessionid=s2; csrftoken=c2"),
+                    private_update(2, 42, "acc_one|127.0.0.1:8080:pxu:pxp\nacc_two|socks5://10.0.0.2:1080"),
+                ]
+                inbox.add(updates, {42})
+                for _ in range(2):
+                    uid, u, msg = inbox.take()
+                    reply = reply_to(msg, 42, client, inbox=inbox)
+                    inbox.finish(uid, u)
+                    self.assertNotIn("s1", reply)
+                    self.assertNotIn("pxp", reply)
+
+                acc_list = reply_to(private_update(3, 42, "/ig_accounts")["message"], 42, client, inbox=inbox)
+                self.assertIn("@acc_one", acc_list)
+                self.assertIn("http://***@127.0.0.1:8080", acc_list)
+                self.assertNotIn("pxp", acc_list)
+
+                chk = reply_to(
+                    private_update(4, 42, "/ig_check acc_one")["message"],
+                    42, client, inbox=inbox,
+                    ig_client_factory=lambda **_kw: fake_ig,
+                )
+                self.assertIn("Cookie hợp lệ", chk)
+                self.assertEqual(inbox.get_instagram_account(42, "acc_one")["cookie"], "sessionid=s1; csrftoken=c1_new")
+            finally:
+                inbox.close()
+
+    def test_ig_next_executes_follow_and_like_and_handles_errors(self):
+        client = Mock(spec=PRSocialClient)
+        client.get_services.return_value = {"services": [
+            {"platform": "instagram", "action": "like", "service_id": 2, "available": 5},
+            {"platform": "instagram", "action": "follow", "service_id": 1, "available": 5},
+        ]}
+        client.get_order.side_effect = [
+            {"response": {"id": 101, "url": "https://www.instagram.com/p/ABC123/", "action": "like", "reward": 0.002}},
+            {"response": {"id": 102, "url": "https://www.instagram.com/target_user/", "action": "follow", "reward": 0.003}},
+            {"response": {"id": 103, "url": "https://www.instagram.com/p/DEAD/", "action": "like", "reward": 0.002}},
+            {"response": {"id": 104, "url": "https://www.instagram.com/other/", "action": "follow", "reward": 0.003}},
+        ]
+        client.check_order.return_value = {"ok": True, "status": "on_check", "reward": 0.002}
+        client.cancel_order.return_value = {"ok": True}
+        client.ignore_order.return_value = {"ok": True}
+
+        fake_ig = Mock(spec=InstagramWebClient)
+        fake_ig.cookie = "sessionid=s1; csrftoken=c1"
+        fake_ig.execute_action.side_effect = [
+            {"ok": True, "action": "like", "target": "ABC123"},
+            {"ok": True, "action": "follow", "target": "target_user"},
+            {"ok": False, "not_found": True, "error": "Bài viết không tồn tại (404)"},
+            {"ok": False, "auth_expired": True, "error": "Cookie hết hạn"},
+        ]
+
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [{"username": "worker_ig", "cookie": "sessionid=s1; csrftoken=c1", "proxy": ""}])
+                state = inbox.instagram_queue(42)
+                state["accounts"] = ["worker_ig"]
+                inbox.save_instagram_queue(42, state)
+
+                def next_cmd():
+                    return reply_to(
+                        private_update(1, 42, "/ig_next")["message"],
+                        42, client, inbox=inbox,
+                        ig_client_factory=lambda **_kw: fake_ig,
+                    )
+
+                self.assertIn("Tự động Like".lower(), next_cmd().lower())
+                self.assertIn("Tự động Follow".lower(), next_cmd().lower())
+                self.assertIn("link hỏng", next_cmd().lower())
+                self.assertIn("hết hạn", next_cmd().lower())
+                client.check_order.assert_any_call(101, "worker_ig")
+                client.check_order.assert_any_call(102, "worker_ig")
+                client.cancel_order.assert_called_once_with(103, "worker_ig")
+                client.ignore_order.assert_called_once_with(104, "worker_ig")
+                self.assertEqual(inbox.get_instagram_account(42, "worker_ig")["status"], "auth_expired")
+                self.assertIsNone(inbox.instagram_queue(42)["assignment"])
+            finally:
+                inbox.close()
+
+    def test_ig_verify_auto_likes_confirmation_post(self):
+        client = Mock(spec=PRSocialClient)
+        client.confirm_instagram_accounts.side_effect = [
+            {"accounts": [{"username": "worker_ig", "state": "none"}]},
+            {"accounts": [{"username": "worker_ig", "state": "waiting", "post_url": "https://www.instagram.com/p/VERIFY1/"}]},
+        ]
+        client.get_services.return_value = {"services": []}
+        fake_ig = Mock(spec=InstagramWebClient)
+        fake_ig.cookie = "sessionid=s1; csrftoken=c1"
+        fake_ig.like_post.return_value = {"ok": True, "action": "like", "target": "VERIFY1"}
+
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [{"username": "worker_ig", "cookie": "sessionid=s1; csrftoken=c1", "proxy": ""}])
+                reply = reply_to(
+                    private_update(1, 42, "/ig_verify worker_ig")["message"],
+                    42, client, inbox=inbox,
+                    ig_client_factory=lambda **_kw: fake_ig,
+                )
+                self.assertIn("Đã tự động Like bài xác minh", reply)
+                fake_ig.like_post.assert_called_once_with("https://www.instagram.com/p/VERIFY1/")
+            finally:
+                inbox.close()
+
+    def test_ig_run_worker_executes_orders_and_stops(self):
+        client = Mock(spec=PRSocialClient)
+        client.get_instagram_limits.return_value = {"accounts": [{"username": "worker_ig", "like": {"wait": 0}, "follow": {"wait": 0}}]}
+        client.get_services.return_value = {"services": [
+            {"platform": "instagram", "action": "like", "service_id": 2, "available": 5, "delay": 1},
+        ]}
+        client.get_order.side_effect = [
+            {"response": {"id": 201, "url": "https://www.instagram.com/p/P1/", "action": "like", "reward": 0.002, "retry_after": 1}},
+            {"response": {"id": 202, "url": "https://www.instagram.com/p/P2/", "action": "like", "reward": 0.003, "retry_after": 1}},
+        ]
+        client.check_order.return_value = {"ok": True, "status": "on_check", "reward": 0.002}
+
+        fake_ig = Mock(spec=InstagramWebClient)
+        fake_ig.cookie = "sessionid=s1; csrftoken=c1"
+        fake_ig.execute_action.return_value = {"ok": True, "action": "like", "target": "P"}
+
+        done_event = Event()
+        notifications = []
+
+        def notify(text):
+            notifications.append(text)
+            if "Kết thúc Auto IG" in text:
+                done_event.set()
+
+        manager = InstagramWorkerManager()
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [{"username": "worker_ig", "cookie": "sessionid=s1; csrftoken=c1", "proxy": ""}])
+                state = inbox.instagram_queue(42)
+                state["accounts"] = ["worker_ig"]
+                state["delay"] = 1
+                inbox.save_instagram_queue(42, state)
+
+                with patch("ig_worker.jitter_delay", return_value=0.05):
+                    start_msg = reply_to(
+                        private_update(1, 42, "/ig_run 2")["message"],
+                        42, client, inbox=inbox,
+                        worker_manager=manager, notify=notify,
+                        ig_client_factory=lambda **_kw: fake_ig,
+                    )
+                    self.assertIn("Đã bật Auto IG", start_msg)
+                    self.assertTrue(done_event.wait(5))
+
+                self.assertEqual(client.check_order.call_count, 2)
+                self.assertTrue(any("Đã xử lý: 2 đơn" in msg for msg in notifications))
+            finally:
+                manager.stop_all()
+                inbox.close()
+
+
+class InstagramEngineTest(unittest.TestCase):
+    def test_normalize_proxy_formats(self):
+        self.assertEqual(normalize_proxy_url("1.2.3.4:8080"), "http://1.2.3.4:8080")
+        self.assertEqual(normalize_proxy_url("1.2.3.4:8080:user:p@ss"), "http://user:p%40ss@1.2.3.4:8080")
+        self.assertEqual(normalize_proxy_url("socks5|user:pass:1.2.3.4:1080"), "socks5://user:pass@1.2.3.4:1080")
+        self.assertEqual(normalize_proxy_url("clear"), "")
+
+    def test_follow_target_and_like_post_and_verify_auth(self):
+        ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
+        html = (
+            '["DTSGInitialData",[],{"token":"dtsg123"}]'
+            '["LSD",[],{"token":"lsd123"}]'
+            '"profile_id":"55555"'
+        )
+        gql_ok = {"data": {"xdt_create_friendship": {"username": "target", "friendship_status": {"following": True}}}}
+        ig.session = Mock()
+        ig.session.get.return_value = Mock(status_code=200, url="https://www.instagram.com/target/", text=html, cookies={})
+        ig.session.post.side_effect = [
+            Mock(status_code=200, text="for (;;);" + '{"data":{"xdt_create_friendship":{"username":"target","friendship_status":{"following":true}}}}', cookies={}),
+            Mock(status_code=200, json=lambda: {"status": "ok"}, cookies={}),
+        ]
+
+        f_res = ig.follow_target("https://www.instagram.com/target/")
+        self.assertTrue(f_res["ok"])
+        self.assertEqual(f_res["action"], "follow")
+        self.assertEqual(gql_ok["data"]["xdt_create_friendship"]["username"], "target")
+
+        l_res = ig.like_post("https://www.instagram.com/p/CGh4a0iRoEx/")
+        self.assertTrue(l_res["ok"])
+        self.assertEqual(l_res["action"], "like")
+
+        ig.session.get.return_value = Mock(status_code=200, url="https://www.instagram.com/accounts/edit/", text="ok", cookies={})
+        self.assertTrue(ig.verify_auth()["ok"])
+
+
+class InteractiveMenuUXTest(unittest.TestCase):
+    def test_interactive_settings_pagination_and_confirmations(self):
+        client = Mock(spec=PRSocialClient)
+        client.get_services.return_value = {"services": [
+            {"service_id": 1, "platform": "instagram", "name": "IG Follow", "available": 10, "reward": 0.002},
+            {"service_id": 2, "platform": "tiktok", "name": "TT Follow", "available": 5, "reward": 0.001},
+        ]}
+        client.confirm_instagram_accounts.return_value = {"accounts": [{"username": "acc_one", "state": "confirmed"}]}
+        client.get_instagram_limits.return_value = {"accounts": [{"like": {"hour": {"used": 0, "cap": 10}, "day": {"used": 0, "cap": 50}, "wait": 0}}]}
+
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [{"username": "acc_one", "cookie": "sessionid=s1; csrftoken=c1", "proxy": ""}])
+                state = inbox.instagram_queue(42)
+                state["accounts"] = ["acc_one"]
+                inbox.save_instagram_queue(42, state)
+                msg = private_update(1, 42, "/menu")["message"]
+
+                # Settings live checkmarks update
+                text, kb = user_menu(msg, 42, client, None, inbox, "menu:mode:follow", True, False)
+                self.assertIn("Follow", text)
+                self.assertIn("✅ ➕ Follow", [b["text"] for row in kb for b in row])
+
+                text, kb = user_menu(msg, 42, client, None, inbox, "menu:delay:30", True, False)
+                self.assertIn("30 giây", text)
+                self.assertIn("✅ ⏱ 30s", [b["text"] for row in kb for b in row])
+
+                # Filtered services & IG roster & PR summary
+                svc_text, svc_kb = user_menu(msg, 42, client, None, inbox, "menu:services:instagram:1", True, False)
+                self.assertIn("IG Follow", svc_text)
+                self.assertNotIn("TT Follow", svc_text)
+                self.assertIn("• IG", [b["text"] for row in svc_kb for b in row])
+
+                list_text, list_kb = user_menu(msg, 42, client, None, inbox, "menu:ig_list:1", True, False)
+                self.assertIn("@acc_one", list_text)
+                self.assertIn("🗑 Xóa toàn bộ IG", [b["text"] for row in list_kb for b in row])
+
+                pr_text, _ = user_menu(msg, 42, client, None, inbox, "menu:ig_pr", True, False)
+                self.assertIn("Đã xác minh", pr_text)
+
+                # Two-step clear confirmation
+                ask_text, ask_kb = user_menu(msg, 42, client, None, inbox, "menu:ig_remove_ask", True, False)
+                self.assertIn("Xác nhận xóa toàn bộ", ask_text)
+                self.assertIn("menu:ig_remove_confirm", [b["callback_data"] for row in ask_kb for b in row])
+
+                done_text, _ = user_menu(msg, 42, client, None, inbox, "menu:ig_remove_confirm", True, False)
+                self.assertIn("Đã xóa toàn bộ", done_text)
+                self.assertEqual(inbox.list_instagram_accounts(42), [])
+            finally:
+                inbox.close()
+
+    def test_ig_verify_all_handles_multiple_accounts(self):
+        client = Mock(spec=PRSocialClient)
+        client.confirm_instagram_accounts.return_value = {"accounts": [{"state": "confirmed"}]}
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [
+                    {"username": "u1", "cookie": "sessionid=a; csrftoken=b", "proxy": ""},
+                    {"username": "u2", "cookie": "sessionid=c; csrftoken=d", "proxy": ""},
+                ])
+                reply = reply_to(private_update(1, 42, "/ig_verify all")["message"], 42, client, inbox=inbox)
+                self.assertIn("@u1", reply)
+                self.assertIn("@u2", reply)
+                self.assertEqual(client.confirm_instagram_accounts.call_count, 2)
+            finally:
+                inbox.close()
 
 
 if __name__ == "__main__":
