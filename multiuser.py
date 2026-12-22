@@ -9,6 +9,13 @@ from pathlib import Path
 from threading import Condition
 
 
+def instagram_names(text):
+    names = [line.strip().removeprefix("@").lower() for line in text.splitlines() if line.strip()]
+    if not names or len(names) > 500 or any(not re.fullmatch(r"[a-z0-9._]{1,30}", name) for name in names):
+        raise ValueError("Danh sách cần từ 1 đến 500 dòng, mỗi dòng chỉ gồm một tên Instagram.")
+    return list(dict.fromkeys(names))
+
+
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -58,6 +65,7 @@ class UpdateQueue:
                 user_id INTEGER PRIMARY KEY, api_token TEXT NOT NULL UNIQUE, webkey TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS blocked_users (user_id INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS instagram_queue (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL);
         """)
         self.condition = Condition()
         self.running_users = set()
@@ -86,6 +94,17 @@ class UpdateQueue:
     def delete_profile(self, user_id):
         with self.condition, self.db:
             self.db.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM instagram_queue WHERE user_id = ?", (user_id,))
+
+    def instagram_queue(self, user_id):
+        with self.condition:
+            row = self.db.execute("SELECT state FROM instagram_queue WHERE user_id = ?", (user_id,)).fetchone()
+        return json.loads(row[0]) if row else {"accounts": [], "quota": 1, "issued": 0, "mode": "mixed",
+                                                "next_action": "like", "assignment": None}
+
+    def save_instagram_queue(self, user_id, state):
+        with self.condition, self.db:
+            self.db.execute("INSERT OR REPLACE INTO instagram_queue VALUES (?, ?)", (user_id, json.dumps(state)))
 
     def is_blocked(self, user_id):
         with self.condition:
@@ -122,15 +141,28 @@ class UpdateQueue:
                 if callback:
                     source = callback.get("message", {})
                     chat = source.get("chat", {})
-                    if (admin_id is None or callback.get("from", {}).get("id") != admin_id
-                            or chat.get("type") != "private" or chat.get("id") != admin_id):
+                    sender = callback.get("from", {})
+                    data = callback.get("data", "")
+                    is_admin_callback = data.startswith("admin:")
+                    if (chat.get("type") != "private" or sender.get("id") is None or chat.get("id") != sender["id"]
+                            or not (data.startswith("menu:") or (is_admin_callback and sender["id"] == admin_id))):
                         continue
-                    message = {"chat": chat, "from": callback["from"], "text": "/admin"}
+                    message = {"chat": chat, "from": sender, "text": "/admin" if is_admin_callback else "/menu"}
                 chat = message.get("chat", {})
                 user_id = message.get("from", {}).get("id")
-                parts = message.get("text", "").split(maxsplit=1)
-                if (chat.get("type") != "private" or user_id is None or chat.get("id") != user_id
-                        or not parts or not parts[0].startswith("/")):
+                if chat.get("type") != "private" or user_id is None or chat.get("id") != user_id:
+                    continue
+                text = message.get("text", "").strip()
+                document = message.get("document", {})
+                file_id = document.get("file_id") if document.get("file_name", "").lower().endswith(".txt") else None
+                looks_like_names = (
+                    (re.fullmatch(r"@?[a-zA-Z0-9._]{1,30}", text) and not text.isdecimal())
+                    or "\n" in text or re.match(r"@?[a-zA-Z0-9._]{1,30}\|", text)
+                )
+                if file_id or (user_id in users and not text.startswith("/") and looks_like_names):
+                    text = f"/ig_add {text}"
+                parts = text.split(maxsplit=1)
+                if not parts or not parts[0].startswith("/"):
                     continue
                 command = parts[0].split("@", 1)[0].lower()
                 if not self_service and user_id not in users and command != "/id" and user_id != admin_id:
@@ -139,12 +171,22 @@ class UpdateQueue:
                 if activation and not self_service:
                     continue
                 command_message = {"chat": {"type": "private", "id": user_id},
-                                   "from": {"id": user_id}, "text": "/activate" if activation else message["text"]}
+                                   "from": {"id": user_id}, "text": text}
                 if activation:
+                    command_message["text"] = "/activate"
                     command_message["message_id"] = message.get("message_id")
+                if command == "/ig_add":
+                    command_message["text"] = "/ig_add"
+                    if file_id:
+                        command_message["ig_file"] = file_id
+                    else:
+                        try:
+                            command_message["ig_names"] = instagram_names(parts[1] if len(parts) > 1 else "")
+                        except ValueError:
+                            command_message["ig_names"] = []
                 if callback:
-                    command_message["admin_callback"] = {"id": callback["id"], "data": callback.get("data", ""),
-                                                         "message_id": source["message_id"]}
+                    field = "admin_callback" if is_admin_callback else "menu_callback"
+                    command_message[field] = {"id": callback["id"], "data": data, "message_id": source["message_id"]}
                 inserted = self.db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?)",
                                            (update["update_id"], user_id, json.dumps(command_message)))
                 if activation and inserted.rowcount:

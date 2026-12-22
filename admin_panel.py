@@ -14,7 +14,7 @@ def admin_screen(inbox, profile_ids, admin_id, action):
         return (
             f"Quản trị bot PR.SOCIAL\n\nHồ sơ đã kích hoạt: {len(profile_ids)}\n"
             f"Telegram ID đang khóa: {len(blocked)}",
-            [[button("Danh sách người dùng", "admin:users:1")]],
+            [[button("Danh sách người dùng", "admin:users:1")], [button("🏠 Menu chính", "menu:home")]],
         )
 
     notice = ""

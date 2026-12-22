@@ -144,6 +144,20 @@ WebKey có giới hạn mặc định 300 lượt gọi API trong 15 phút trên
 
 PR.SOCIAL giữ mỗi nhiệm vụ trong 600 giây. Nếu bot báo giới hạn hoặc hết đơn, đợi hết thời gian hiển thị rồi gửi lại lệnh nhận nhiệm vụ. Một số nhiệm vụ Instagram cần PR.SOCIAL kiểm tra trước khi ghi nhận thưởng. Các lệnh xác nhận và trả nhiệm vụ dùng ID và tên tài khoản trong tin nhắn nên vẫn sử dụng được sau khi khởi động lại bot nếu nhiệm vụ còn hạn.
 
+### Hàng chờ Instagram
+
+Mở `/start` hoặc `/menu` trong chế độ nhiều người, chọn **Instagram** để nhận đơn, nhập tài khoản, đổi chế độ và xem trạng thái. Sau khi nhận đơn, dùng **Mở link nhiệm vụ**, thực hiện thao tác trên tài khoản đã chọn rồi bấm **Đã làm xong**. Mỗi nút xác nhận gắn với đơn đang hiển thị.
+
+Trong chế độ nhiều người, gửi file `.txt` UTF-8 tối đa 16 KB, dán danh sách vào chat riêng hoặc dùng `/ig_add <username>`. Mỗi dòng chỉ ghi một username Instagram (có thể có dấu `@`); không gửi cookie hay proxy. Bot bỏ qua tên trùng trong danh sách và lưu tối đa 500 tài khoản cho mỗi Telegram ID. Tài khoản cần được liên kết với key PR.SOCIAL của người dùng qua `/link instagram <username>` trước khi nhận đơn.
+
+- `/ig_queue` xem tài khoản tiếp theo và cấu hình hiện tại.
+- `/ig_set follow 3` đặt ba nhiệm vụ Follow mỗi lượt. Dùng `like` hoặc `tym` để Thả tim, hoặc `mixed` để xen kẽ hai loại khi có đơn. Các lựa chọn này cũng có trong menu **Cấu hình lượt**.
+- `/ig_next` nhận một đơn để tự thao tác trong Instagram. Bot giữ đơn này cho tới khi bạn gửi `/done`, `/skip`, `/broken` hoặc đơn hết hạn. Khi đủ số đơn đã nhận trong lượt, bot chuyển tài khoản đó xuống cuối hàng. Hết một vòng, hàng chờ quay lại tài khoản đầu tiên.
+- `/ig_skip_account` chuyển sang tài khoản sau khi bạn đã xử lý đơn đang giữ. `/ig_remove <username>` gỡ tài khoản khỏi hàng chờ.
+- `/ig_status [username]` xem trạng thái xác minh, `/ig_limits [username]` xem hạn mức Like và Follow theo giờ, ngày và số giây cần chờ. Khi bỏ username, bot dùng tài khoản đầu hàng.
+
+Bot lưu hàng chờ cùng hồ sơ của từng người trong SQLite. Giữ file SQLite trên ổ lưu bền khi cập nhật app.
+
 ## Kiểm thử cục bộ
 
 ```powershell
