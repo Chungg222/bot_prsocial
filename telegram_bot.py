@@ -12,28 +12,45 @@ from pathlib import Path
 import requests
 
 from admin_panel import admin_screen
-from bot_menu import MENU_COMMANDS, MENU_PAGES, menu_keyboard, order_buttons
-from multiuser import UpdateQueue, instagram_names, load_users
+from bot_menu import (
+    MENU_COMMANDS,
+    auto_next_keyboard,
+    ig_list_keyboard,
+    ig_pr_keyboard,
+    ig_remove_confirm_keyboard,
+    ig_status_keyboard,
+    is_editable_menu_action,
+    menu_keyboard,
+    order_buttons,
+    paged_list_keyboard,
+    parse_paged_menu_action,
+)
+from ig_engine import (
+    InstagramWebClient,
+    looks_like_proxy_batch,
+    mask_proxy_url,
+    parse_ig_account_lines,
+    parse_proxy_lines,
+)
+from ig_worker import InstagramWorkerManager, auto_confirm_instagram_account, execute_ig_order
+from multiuser import IG_CREDENTIAL_WARNING, UpdateQueue, has_instagram_cookie, instagram_names, load_users
 from prsocial import PRSocialAPIError, PRSocialClient, load_config
 from webkey import WebKeyGate, verify_endpoint
 
 
-HELP = """PR.SOCIAL · nhận từng nhiệm vụ
+HELP = """✨ PR.SOCIAL · Auto Instagram Cookie
 
-/services [platform] [trang] — xem mã dịch vụ và số đơn đang mở
-/accounts [platform] [trang] — xem tài khoản đã liên kết
-/link <platform> <username> — liên kết tài khoản
-/take <service_id> <username> — nhận nhiệm vụ và link
-/done <order_id> <username> — xác nhận sau khi đã làm xong
-/skip <order_id> <username> — bỏ qua nhiệm vụ
-/broken <order_id> <username> — báo link hỏng hoặc không truy cập được
-/ig_queue — xem hàng chờ Instagram và cách cấu hình
-/ig_status [username] — xem trạng thái xác minh Instagram
-/ig_limits [username] — xem hạn mức Instagram
-/id — xem Telegram ID của bạn
+🎛 Điều khiển trực tiếp bằng nút bấm qua /start hoặc /menu.
 
-Ví dụ: /services tiktok rồi /take 12 ten_tai_khoan
-Mở link và thực hiện nhiệm vụ trên tài khoản đã chọn. Bạn có 10 phút từ lúc nhận để xác nhận hoặc trả nhiệm vụ."""
+📥 Nạp tài khoản & Proxy:
+Dán trực tiếp hoặc gửi file `.txt` (tự nhận diện & xóa tin nhắn nhạy cảm):
+• `username|cookie` hoặc `username|cookie|proxy`
+• `username|proxy` hoặc mỗi dòng 1 proxy (`ip:port:user:pass`, `socks5://...`)
+
+⌨️ Lệnh nhanh:
+• /ig_run [số_đơn] · /ig_stop · /ig_auto_status
+• /ig_next · /ig_check [user] · /ig_verify [user|all]
+• /services · /accounts · /id"""
 
 PR_ERRORS = {
     "api_token_invalid": "Token PR.SOCIAL không hợp lệ hoặc đã bị thu hồi.",
@@ -55,10 +72,10 @@ PR_ERRORS = {
 }
 
 PAGE_SIZE = 12
-BLOCKED_MESSAGE = "Telegram ID của bạn đang bị quản trị viên khóa quyền dùng bot."
+BLOCKED_MESSAGE = "🔒 Telegram ID của bạn đang bị quản trị viên khóa quyền dùng bot."
 ACTIVATION_HELP = (
-    "Gửi /activate <key_WebKey> <token_PR_SOCIAL> trong chat riêng để kích hoạt hoặc đổi thông tin. "
-    "Bot sẽ xóa tin nhắn chứa key và token sau khi nhận. Gửi /logout để gỡ thông tin đã lưu."
+    "🔐 Gửi `/activate <key_WebKey> <token_PR_SOCIAL>` trong chat riêng để kích hoạt hồ sơ.\n"
+    "Bot sẽ tự xóa tin nhắn chứa key và token ngay sau khi nhận."
 )
 
 
@@ -71,17 +88,49 @@ def positive_id(text):
 def order_message(order, account):
     order_id = order["id"]
     details = " / ".join(filter(None, (order.get("platform"), order.get("action"))))
-    lines = [f"Nhiệm vụ #{order_id}" + (f" · {details}" if details else "")]
+    lines = [f"🎯 Nhiệm vụ #{order_id}" + (f" · {details}" if details else "")]
     reward = order.get("reward")
     delay = order.get("retry_after")
     if reward is not None:
-        lines.append(f"Thưởng dự kiến ${reward}")
-    lines.extend([f"Tài khoản {account}", order["url"], "", "Xử lý đơn trong vòng 10 phút."])
+        lines.append(f"💰 Thưởng dự kiến: ${reward}")
+    lines.extend([f"👤 Tài khoản: @{account.removeprefix('@')}", f"🔗 {order['url']}", "", "⏱ Xử lý đơn trong vòng 10 phút."])
     if delay:
-        lines.append(f"Nên chờ {delay} giây giữa các thao tác trên tài khoản này.")
+        lines.append(f"💤 Nên chờ {delay} giây giữa các thao tác trên tài khoản này.")
     pair = f"{order_id} {account}"
-    lines.extend([f"Hoàn thành: /done {pair}", f"Bỏ qua: /skip {pair}", f"Link hỏng: /broken {pair}"])
+    lines.extend([f"✅ Hoàn thành: /done {pair}", f"⏭ Bỏ qua: /skip {pair}", f"🔗 Link hỏng: /broken {pair}"])
     return "\n".join(lines)
+
+
+def _format_paged_list(client, kind, platform=None, page=1):
+    if kind == "services":
+        services = client.get_services()["services"]
+        services = [item for item in services if not platform or item["platform"] == platform]
+        total = len(services)
+        pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        page = min(page, pages)
+        start = (page - 1) * PAGE_SIZE
+        rows = [
+            f"• `{s.get('service_id', '?')}` · {s.get('platform', '?')} · {str(s.get('name') or s.get('action') or '')[:60]}"
+            f" · {s.get('available', '?')} đơn · ${s.get('reward', '?')}"
+            for s in services[start:start + PAGE_SIZE]
+        ]
+        title = "📋 Dịch vụ PR.SOCIAL"
+    else:
+        result = client.list_accounts(platform=platform, page=page, limit=PAGE_SIZE)
+        total = result["total"]
+        pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        status_icons = {"passed": "🟢", "skipped": "⚪️", "pending": "🟡", "failed": "🔴"}
+        rows = [
+            f"• {status_icons.get(a.get('check_status'), '▫️')} {a.get('platform', '?')}"
+            f" · @{str(a.get('username') or '')[:60]} ({a.get('check_status') or '—'})"
+            for a in result["accounts"]
+        ]
+        title = "👤 Tài khoản liên kết PR.SOCIAL"
+    plat_tag = f" ({platform})" if platform else ""
+    if not rows:
+        return f"{title}{plat_tag}\n\nKhông có kết quả ở trang này.", pages
+    header = f"{title}{plat_tag} · Trang {page}/{pages} ({total} kết quả)"
+    return "\n".join([header, "──────────────", *rows]), pages
 
 
 def run_command(client, command, args, inbox=None, user_id=None):
@@ -94,27 +143,11 @@ def run_command(client, command, args, inbox=None, user_id=None):
         platform = args[0].lower() if args and not args[0].isdecimal() else None
         has_page = len(args) == 2 or (len(args) == 1 and platform is None)
         page = positive_id(args[-1]) if has_page else 1
-        if command == "/services":
-            services = client.get_services()["services"]
-            services = [item for item in services if not platform or item["platform"] == platform]
-            start = (page - 1) * PAGE_SIZE
-            rows = [
-                f"{s['service_id']} · {s['platform']} · {s['name'][:100]} · {s['available']} đơn · ${s['reward']}"
-                for s in services[start:start + PAGE_SIZE]
-            ]
-            total = len(services)
-        else:
-            result = client.list_accounts(platform=platform, page=page, limit=PAGE_SIZE)
-            rows = [
-                f"{a['platform']} · {a['username'][:100]} · kiểm tra: {a.get('check_status') or '—'}"
-                for a in result["accounts"]
-            ]
-            total = result["total"]
-        if not rows:
-            return "Không có kết quả ở trang này."
-        if page * PAGE_SIZE < total:
-            rows.append(f"Trang sau: {command} {platform + ' ' if platform else ''}{page + 1}")
-        return "\n".join([f"Trang {page} · {total} kết quả", *rows])
+        kind = "services" if command == "/services" else "accounts"
+        text, pages = _format_paged_list(client, kind, platform=platform, page=page)
+        if page < pages and "Không có kết quả" not in text:
+            text += f"\n\nTrang sau: {command} {platform + ' ' if platform else ''}{page + 1}"
+        return text
 
     if command == "/link":
         if len(args) != 2:
@@ -164,15 +197,160 @@ def run_command(client, command, args, inbox=None, user_id=None):
     return f"Đã bỏ qua nhiệm vụ #{order_id}." if command == "/skip" else f"Đã báo link hỏng cho nhiệm vụ #{order_id}."
 
 
-def instagram_command(client, command, args, message, inbox, user_id, get_file):
+def _link_instagram_accounts(client, usernames):
+    try:
+        batches = client.add_accounts_chunked("instagram", usernames)
+    except PRSocialAPIError as err:
+        return f"Chưa liên kết được lên PR.SOCIAL ({err.code})."
+    if not isinstance(batches, list):
+        return ""
+    added = sum(b.get("added", 0) for b in batches if isinstance(b, dict))
+    reactivated = sum(b.get("reactivated", 0) for b in batches if isinstance(b, dict))
+    already = sum(b.get("already_yours", 0) for b in batches if isinstance(b, dict))
+    taken = [u for b in batches if isinstance(b, dict) for u in (b.get("taken") or [])]
+    on_site = [u for b in batches if isinstance(b, dict) for u in (b.get("on_site") or [])]
+    limit_reached = [u for b in batches if isinstance(b, dict) for u in (b.get("limit_reached") or [])]
+    parts = [f"+{added} mới"]
+    if reactivated:
+        parts.append(f"{reactivated} kích hoạt lại")
+    if already:
+        parts.append(f"{already} đã có")
+    if taken:
+        parts.append(f"{len(taken)} đã thuộc người khác")
+    if on_site:
+        parts.append(f"{len(on_site)} đang dùng trên web")
+    if limit_reached:
+        parts.append(f"{len(limit_reached)} chạm giới hạn")
+    return "PR.SOCIAL: " + ", ".join(parts) + "."
+
+
+def _cookie_status_label(rec):
+    if not rec or not rec.get("cookie"):
+        return "▫️ Chưa có cookie"
+    st = rec.get("status", "ok")
+    if st == "auth_expired":
+        return "❌ Cookie hết hạn"
+    if st == "rate_limited":
+        return "⚠️ Giới hạn tốc độ"
+    return "🟢 Cookie OK"
+
+
+def _ig_queue_dashboard_text(inbox, user_id, worker_manager=None):
     state = inbox.instagram_queue(user_id)
     accounts = state["accounts"]
-    if command in {"/ig_status", "/ig_limits"}:
+    saved = inbox.list_instagram_accounts(user_id)
+    with_cookie = sum(1 for r in saved if r.get("cookie") and r.get("status") != "auth_expired")
+    expired = sum(1 for r in saved if r.get("status") == "auth_expired")
+    current = f"@{accounts[0]}" if accounts else "chưa có"
+    is_run = bool(worker_manager and worker_manager.is_running(user_id))
+    mode_map = {"follow": "➕ Follow", "like": "❤️ Like", "mixed": "🔀 Hỗn hợp"}
+    mode_lbl = mode_map.get(state["mode"], state["mode"])
+    lines = [
+        "📷 Trung tâm Instagram",
+        "──────────────",
+        f"• Auto IG: {'🟢 Đang chạy' if is_run else '⚪️ Đang tắt'}",
+        f"• Đội hình: {len(accounts)} acc ({with_cookie} cookie OK" + (f", {expired} hết hạn)" if expired else ")"),
+        f"• Lượt kế tiếp: {current} ({state['issued']}/{state['quota']} đơn)",
+        f"• Chế độ: {mode_lbl} · nghỉ ~{state['delay']}s",
+    ]
+    if is_run and worker_manager is not None:
+        lines.extend(["", worker_manager.status_text(user_id)])
+    else:
+        lines.append("\n💡 Dùng các nút bên dưới để chạy, kiểm tra cookie hoặc dán `username|cookie|proxy` để thêm acc.")
+    return "\n".join(lines), is_run, state
+
+
+def _ig_accounts_page_text(inbox, user_id, page=1, per_page=10):
+    state = inbox.instagram_queue(user_id)
+    accounts = state["accounts"]
+    saved = {r["username"]: r for r in inbox.list_instagram_accounts(user_id)}
+    ordered = list(accounts) + [u for u in saved if u not in accounts]
+    if not ordered:
+        return "💎 Đội hình Instagram trống.\n\nHãy bấm 📥 Nhập Cookie và gửi `username|cookie|proxy` hoặc file .txt.", 1, False
+    pages = max(1, (len(ordered) + per_page - 1) // per_page)
+    page = max(1, min(page, pages))
+    start = (page - 1) * per_page
+    cookie_cnt = sum(1 for u in ordered if saved.get(u, {}).get("cookie"))
+    lines = [
+        f"💎 Đội hình Instagram · Trang {page}/{pages}",
+        f"Tổng: {len(ordered)} tài khoản ({cookie_cnt} có cookie)",
+        "──────────────",
+    ]
+    for uname in ordered[start:start + per_page]:
+        rec = saved.get(uname)
+        st = _cookie_status_label(rec)
+        px = mask_proxy_url(rec.get("proxy", "")) if rec and rec.get("proxy") else "IP gốc"
+        mark = "👉 " if accounts and uname == accounts[0] else "• "
+        lines.append(f"{mark}@{uname} · {st} · 🌐 {px}")
+    return "\n".join(lines), pages, True
+
+
+def _ig_pr_summary_text(client, inbox, user_id):
+    state = inbox.instagram_queue(user_id)
+    accounts = state["accounts"]
+    if not accounts:
+        return "⚠️ Hàng chờ Instagram đang trống. Hãy thêm tài khoản trước."
+    account = accounts[0]
+    lines = [f"📊 Trạng thái & Hạn mức @{account}", "──────────────"]
+    conf = client.confirm_instagram_accounts(usernames=[account])
+    if account in conf.get("not_linked", []):
+        lines.append(f"• Xác minh PR: ⚪️ Chưa liên kết (`/link instagram {account}`)")
+    elif conf.get("accounts"):
+        item = conf["accounts"][0]
+        labels = {"none": "⚪️ Chưa xác minh (cần 1 Like)", "waiting": "🟡 Đang chờ Like bài xác minh",
+                  "checking": "🔵 Đang kiểm tra", "failed": "🔴 Xác minh trước chưa đạt",
+                  "confirmed": "🟢 Đã xác minh"}
+        lines.append(f"• Xác minh PR: {labels.get(item.get('state'), item.get('state'))}")
+        if item.get("post_url"):
+            lines.append(f"• Bài xác minh: {item['post_url']}")
+    lim_rows = client.get_instagram_limits(usernames=[account]).get("accounts") or []
+    if lim_rows:
+        for action in ("like", "follow"):
+            limits = lim_rows[0].get(action)
+            if limits is not None:
+                hour, day = limits["hour"], limits["day"]
+                lines.append(
+                    f"• {action.title()}: giờ {hour['used']}/{hour['cap']} · ngày {day['used']}/{day['cap']}"
+                    f" · chờ {limits.get('wait', 0)}s"
+                )
+    return "\n".join(lines)
+
+
+def instagram_command(client, command, args, message, inbox, user_id, get_file,
+                      worker_manager=None, notify=None, ig_client_factory=None, webkey=None):
+    state = inbox.instagram_queue(user_id)
+    accounts = state["accounts"]
+    if command in {"/ig_status", "/ig_verify", "/ig_confirm", "/ig_limits"}:
+        if command in {"/ig_verify", "/ig_confirm"} and args and args[0].lower() == "all":
+            saved = {r["username"]: r for r in inbox.list_instagram_accounts(user_id)}
+            targets = [u for u in (list(accounts) + [k for k in saved if k not in accounts])
+                       if saved.get(u, {}).get("cookie")][:20]
+            if not targets:
+                return "⚠️ Chưa có tài khoản Instagram nào lưu cookie để xác minh tự động."
+            lines = ["🛡 Tự động xác minh Instagram:"]
+            for uname in targets:
+                res = auto_confirm_instagram_account(
+                    client, inbox, user_id, uname, ig_client_factory=ig_client_factory
+                )
+                icon = "✅" if res.get("ok") else "▫️"
+                lines.append(f"• @{uname}: {icon} {res['message']}")
+            return "\n".join(lines)
         if len(args) > 1 or (not args and not accounts):
             raise ValueError(f"Nhập {command} <username> hoặc thêm tài khoản vào hàng chờ.")
         account = instagram_names(args[0])[0] if args else accounts[0]
-        if command == "/ig_status":
-            rows = client.confirm_instagram_accounts(usernames=[account])["accounts"]
+        if command in {"/ig_verify", "/ig_confirm"}:
+            acc_rec = inbox.get_instagram_account(user_id, account)
+            if acc_rec and acc_rec.get("cookie"):
+                res = auto_confirm_instagram_account(
+                    client, inbox, user_id, account, ig_client_factory=ig_client_factory
+                )
+                return res["message"]
+        if command in {"/ig_status", "/ig_verify", "/ig_confirm"}:
+            options = {"post": True} if command in {"/ig_verify", "/ig_confirm"} else {}
+            result = client.confirm_instagram_accounts(usernames=[account], **options)
+            if account in result.get("not_linked", []):
+                return f"@{account} chưa liên kết. Dùng /link instagram {account}."
+            rows = result["accounts"]
             if not rows:
                 return f"PR.SOCIAL chưa trả trạng thái xác minh cho @{account}."
             item = rows[0]
@@ -182,6 +360,8 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file):
             lines = [f"Xác minh @{account}", labels.get(item.get("state"), "Chưa rõ trạng thái")]
             if item.get("post_url"):
                 lines.append(item["post_url"])
+            if item.get("until"):
+                lines.append(f"Hạn xác minh: {item['until']}")
             if item.get("retry_after"):
                 lines.append(f"Kiểm tra lại sau {item['retry_after']} giây.")
             return "\n".join(lines)
@@ -196,50 +376,205 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file):
                 lines.append(f"{action.title()} · giờ {hour['used']}/{hour['cap']} · ngày {day['used']}/{day['cap']}"
                              f" · chờ {limits.get('wait', 0)} giây")
         return "\n".join(lines)
+
     if command == "/ig_queue":
-        current = f"@{accounts[0]}" if accounts else "chưa có"
-        return (f"Instagram · {len(accounts)} tài khoản · tiếp theo {current}\n"
-                f"Chế độ {state['mode']} · lượt hiện tại {state['issued']}/{state['quota']} nhiệm vụ\n\n"
-                "Gửi file .txt mỗi dòng một username, hoặc /ig_add <username>.\n"
-                "/ig_set <follow|like|mixed> <số đơn mỗi lượt>\n"
-                "/ig_next — nhận một đơn · /ig_skip_account — sang tài khoản kế\n"
-                "/ig_remove <username> — gỡ tài khoản khỏi hàng chờ")
+        text, _, _ = _ig_queue_dashboard_text(inbox, user_id, worker_manager)
+        return text
+
+    if command == "/ig_accounts":
+        text, _, _ = _ig_accounts_page_text(inbox, user_id, page=1, per_page=25)
+        return text
+
+    if command == "/ig_check":
+        if len(args) > 1:
+            raise ValueError("Dùng /ig_check [username].")
+        saved = {r["username"]: r for r in inbox.list_instagram_accounts(user_id)}
+        targets = [instagram_names(args[0])[0]] if args else [u for u in saved if saved[u].get("cookie")][:20]
+        if not targets:
+            return "⚠️ Chưa có tài khoản Instagram nào lưu cookie để kiểm tra."
+        lines = ["🔍 Kết quả kiểm tra Cookie Instagram:", "──────────────"]
+        ok_cnt = 0
+        for uname in targets:
+            rec = saved.get(uname)
+            if not rec or not rec.get("cookie"):
+                lines.append(f"• @{uname}: ▫️ Chưa có cookie")
+                continue
+            ig_cli = (ig_client_factory(cookie=rec["cookie"], proxy=rec.get("proxy", ""))
+                      if ig_client_factory else InstagramWebClient(cookie=rec["cookie"], proxy=rec.get("proxy", "")))
+            try:
+                res = ig_cli.verify_auth()
+                if ig_cli.cookie and ig_cli.cookie != rec["cookie"]:
+                    inbox.update_instagram_account_cookie(user_id, uname, ig_cli.cookie)
+            finally:
+                if hasattr(ig_cli, "close"):
+                    ig_cli.close()
+            if res.get("ok"):
+                ok_cnt += 1
+                inbox.set_instagram_account_status(user_id, uname, "ok", "")
+                lines.append(f"• @{uname}: 🟢 {res.get('detail')}")
+            elif res.get("auth_expired"):
+                inbox.set_instagram_account_status(user_id, uname, "auth_expired", res.get("detail", ""))
+                lines.append(f"• @{uname}: ❌ {res.get('detail')}")
+            elif res.get("rate_limited"):
+                inbox.set_instagram_account_status(user_id, uname, "rate_limited", res.get("detail", ""))
+                lines.append(f"• @{uname}: ⚠️ {res.get('detail')}")
+            else:
+                lines.append(f"• @{uname}: ⚠️ {res.get('detail')}")
+        lines.append(f"\nTổng kết: {ok_cnt}/{len(targets)} cookie hợp lệ.")
+        return "\n".join(lines)
+
     if command == "/ig_add":
-        names = get_file(message["ig_file"]) if "ig_file" in message else message.get("ig_names", [])
-        if not names:
-            raise ValueError("Mỗi dòng chỉ gồm một tên Instagram. Không gửi cookie hoặc proxy.")
+        if "ig_file" in message:
+            raw_or_list = get_file(message["ig_file"])
+        elif "ig_payload" in message:
+            raw_or_list = message["ig_payload"]
+        elif "ig_names" in message:
+            raw_or_list = message["ig_names"]
+        else:
+            raw_or_list = "\n".join(args)
+
+        if isinstance(raw_or_list, list):
+            names = raw_or_list
+            if not names:
+                raise ValueError("Mỗi dòng gồm một username hoặc `username|cookie|proxy`.")
+            fresh = [name for name in names if name not in accounts]
+            if len(accounts) + len(fresh) > 500:
+                raise ValueError("Hàng chờ chứa tối đa 500 tài khoản Instagram.")
+            accounts.extend(fresh)
+            inbox.save_instagram_queue(user_id, state)
+            return f"Đã thêm {len(fresh)} tài khoản vào hàng chờ. Tổng {len(accounts)}. Xem /ig_queue."
+
+        raw_text = str(raw_or_list or "").strip()
+        if not raw_text:
+            raise ValueError("Gửi `username|cookie|proxy` (mỗi acc một dòng) hoặc file .txt.")
+        if not has_instagram_cookie(raw_text) and "=" not in raw_text and looks_like_proxy_batch(raw_text):
+            targeted, pool = parse_proxy_lines(raw_text)
+            updated, missing = inbox.set_instagram_proxies(user_id, targeted, pool, target_order=accounts)
+            if updated == 0 and not missing:
+                return "Chưa có tài khoản Instagram nào lưu cookie để gắn proxy. Hãy gửi `username|cookie` trước."
+            msg = f"Đã tự nhận diện & cập nhật proxy cho {updated} tài khoản Instagram."
+            if missing:
+                msg += f" Chưa có cookie của: {', '.join('@' + u for u in missing[:10])}."
+            return msg
+        if "|" in raw_text or has_instagram_cookie(raw_text):
+            items = parse_ig_account_lines(raw_text, max_items=500)
+            fresh = [it["username"] for it in items if it["username"] not in accounts]
+            if len(accounts) + len(fresh) > 500:
+                raise ValueError("Hàng chờ chứa tối đa 500 tài khoản Instagram.")
+            inbox.save_instagram_accounts(user_id, items)
+            accounts.extend(fresh)
+            inbox.save_instagram_queue(user_id, state)
+            link_note = _link_instagram_accounts(client, [it["username"] for it in items])
+            proxy_cnt = sum(1 for it in items if it.get("proxy"))
+            proxy_note = f" ({proxy_cnt} kèm proxy)" if proxy_cnt else ""
+            return (f"Đã lưu {len(items)} cookie Instagram{proxy_note}. "
+                    f"Hàng chờ: +{len(fresh)} mới (tổng {len(accounts)})."
+                    + (f"\n{link_note}" if link_note else ""))
+
+        names = instagram_names(raw_text)
         fresh = [name for name in names if name not in accounts]
         if len(accounts) + len(fresh) > 500:
             raise ValueError("Hàng chờ chứa tối đa 500 tài khoản Instagram.")
         accounts.extend(fresh)
         inbox.save_instagram_queue(user_id, state)
         return f"Đã thêm {len(fresh)} tài khoản vào hàng chờ. Tổng {len(accounts)}. Xem /ig_queue."
+
+    if command in {"/ig_proxy", "/ig_proxy_add"}:
+        if "ig_proxy_file" in message:
+            raw_proxy = get_file(message["ig_proxy_file"])
+            if isinstance(raw_proxy, list):
+                raw_proxy = "\n".join(raw_proxy)
+        elif "ig_payload" in message:
+            raw_proxy = message["ig_payload"]
+        elif len(args) == 2 and "|" not in args[0] and "\n" not in " ".join(args):
+            raw_proxy = f"{args[0]}|{args[1]}"
+        else:
+            raw_proxy = "\n".join(args)
+        if not str(raw_proxy or "").strip():
+            raise ValueError("Dùng /ig_proxy <username|proxy> hoặc gửi danh sách proxy / file .txt.")
+        targeted, pool = parse_proxy_lines(str(raw_proxy))
+        updated, missing = inbox.set_instagram_proxies(user_id, targeted, pool, target_order=accounts)
+        if updated == 0 and not missing:
+            return "Chưa có tài khoản Instagram nào lưu cookie để gắn proxy. Hãy /ig_add username|cookie trước."
+        msg = f"Đã cập nhật proxy cho {updated} tài khoản Instagram."
+        if missing:
+            msg += f" Không tìm thấy cookie của: {', '.join('@' + u for u in missing[:10])}."
+        return msg
+
+    if command == "/ig_delay":
+        if len(args) != 1:
+            raise ValueError("Dùng /ig_delay <giây> (từ 5 đến 300 giây).")
+        delay = max(5, min(300, positive_id(args[0])))
+        state["delay"] = delay
+        inbox.save_instagram_queue(user_id, state)
+        return f"Đã đặt thời gian nghỉ giữa các thao tác cùng acc là {delay} giây."
+
     if command == "/ig_set":
-        mode = args[0].lower() if len(args) == 2 else ""
+        if len(args) not in {2, 3}:
+            raise ValueError("Dùng /ig_set <follow|like|tym|mixed> <số nhiệm vụ mỗi lượt> [nghỉ_giây].")
+        mode = args[0].lower()
         if mode == "tym":
             mode = "like"
         if mode not in {"follow", "like", "mixed"}:
-            raise ValueError("Dùng /ig_set <follow|like|tym|mixed> <số nhiệm vụ mỗi lượt>.")
-        state.update(mode=mode, quota=positive_id(args[1]), issued=0, next_action="like")
+            raise ValueError("Dùng /ig_set <follow|like|tym|mixed> <số nhiệm vụ mỗi lượt> [nghỉ_giây].")
+        delay = max(5, min(300, positive_id(args[2]))) if len(args) == 3 else state.get("delay", 15)
+        state.update(mode=mode, quota=positive_id(args[1]), issued=0, next_action="like", delay=delay)
         inbox.save_instagram_queue(user_id, state)
-        return f"Đã chọn {state['mode']} với {state['quota']} nhiệm vụ mỗi tài khoản trong một lượt."
+        return (f"Đã chọn {state['mode']} với {state['quota']} nhiệm vụ mỗi tài khoản trong một lượt "
+                f"(nghỉ ~{state['delay']} giây).")
+
     if command == "/ig_remove":
         if len(args) != 1:
-            raise ValueError("Dùng /ig_remove <username>.")
-        account = instagram_names(args[0])[0]
-        if account not in accounts:
-            return "Tài khoản này không có trong hàng chờ."
-        if account == accounts[0]:
+            raise ValueError("Dùng /ig_remove <username|all>.")
+        if args[0].lower() == "all":
+            if worker_manager and worker_manager.is_running(user_id):
+                worker_manager.stop(user_id)
+            removed_db = inbox.remove_instagram_account(user_id, "all")
+            cnt_q = len(accounts)
+            state["accounts"] = []
             state["issued"] = 0
-        accounts.remove(account)
-        inbox.save_instagram_queue(user_id, state)
-        return f"Đã gỡ @{account} khỏi hàng chờ."
+            state["assignment"] = None
+            inbox.save_instagram_queue(user_id, state)
+            return f"Đã xóa toàn bộ {max(cnt_q, removed_db)} tài khoản Instagram và cookie đã lưu."
+        account = instagram_names(args[0])[0]
+        removed_db = inbox.remove_instagram_account(user_id, account)
+        in_queue = account in accounts
+        if not in_queue and not removed_db:
+            return "Tài khoản này không có trong hàng chờ."
+        if in_queue:
+            if account == accounts[0]:
+                state["issued"] = 0
+            accounts.remove(account)
+            inbox.save_instagram_queue(user_id, state)
+        return f"Đã gỡ @{account} khỏi hàng chờ và xóa cookie đã lưu."
+
+    if command == "/ig_run":
+        if len(args) > 1:
+            raise ValueError("Dùng /ig_run [số_đơn].")
+        max_orders = positive_id(args[0]) if args else 0
+        if worker_manager is None:
+            return "Bộ chạy Auto IG chưa sẵn sàng."
+        return worker_manager.start(
+            user_id, client, webkey, inbox, notify or (lambda _txt: None),
+            max_orders=max_orders, ig_client_factory=ig_client_factory,
+        )
+
+    if command == "/ig_stop":
+        if worker_manager is None:
+            return "Auto IG hiện không chạy."
+        return worker_manager.stop(user_id)
+
+    if command == "/ig_auto_status":
+        if worker_manager is None:
+            return "Auto IG đang tắt."
+        return worker_manager.status_text(user_id)
+
     if assignment := state["assignment"]:
         remaining = int(assignment["expires"] - time.time())
         if remaining > 0:
             return f"Bạn đang giữ một đơn Instagram · còn {remaining} giây.\n\n{assignment['reply']}"
     if not accounts:
-        return "Hàng chờ trống. Gửi file .txt hoặc dùng /ig_add <username>."
+        return "Hàng chờ trống. Gửi `username|cookie|proxy` hoặc file .txt."
     if command == "/ig_skip_account":
         accounts.append(accounts.pop(0))
         state["issued"] = 0
@@ -257,6 +592,35 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file):
         return "Hiện chưa có đơn Instagram cho lựa chọn này."
     account = accounts[0]
     order = client.get_order(available[action], account)["response"]
+    order_action = order.get("action") or action
+
+    auto_res = execute_ig_order(
+        client, inbox, user_id, dict(order, action=order_action), account,
+        ig_client_factory=ig_client_factory,
+    )
+    if auto_res is not None:
+        state["assignment"] = None
+        state["next_action"] = "follow" if action == "like" else "like"
+        state["issued"] += 1
+        if state["issued"] >= state["quota"]:
+            accounts.append(accounts.pop(0))
+            state["issued"] = 0
+        inbox.save_instagram_queue(user_id, state)
+
+        act_label = "Like" if order_action == "like" else "Follow"
+        if auto_res.get("ok"):
+            if auto_res["outcome"] == "on_check":
+                return (f"✅ Đã tự động {act_label} đơn #{order['id']} bằng @{account}!\n"
+                        f"PR.SOCIAL đang kiểm tra để cộng thưởng (${order.get('reward')}).")
+            reward = auto_res.get("reward")
+            return (f"✅ Đã tự động {act_label} & xác nhận đơn #{order['id']} bằng @{account}!"
+                    + (f" Thưởng ${reward}." if reward is not None else ""))
+        if auto_res["outcome"] == "broken":
+            return f"🔗 Đơn #{order['id']} (@{account}) bị lỗi link hỏng (404) -> Đã tự động báo /broken."
+        if auto_res["outcome"] == "auth_expired":
+            return f"⚠️ @{account}: {auto_res['error']} -> Đã trả đơn #{order['id']} và đánh dấu cookie hết hạn."
+        return f"⏭ Không thực hiện được đơn #{order['id']} (@{account}): {auto_res['error']} -> Đã trả đơn."
+
     reply = order_message(order, account)
     state["assignment"] = {"id": order["id"], "account": account, "expires": time.time() + 600,
                            "reply": reply, "url": order["url"]}
@@ -269,7 +633,8 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file):
     return reply
 
 
-def reply_to(message, owner_id, client, webkey=None, inbox=None, get_file=None):
+def reply_to(message, owner_id, client, webkey=None, inbox=None, get_file=None,
+             worker_manager=None, notify=None, ig_client_factory=None):
     chat = message.get("chat", {})
     sender = message.get("from", {})
     parts = message.get("text", "").split()
@@ -282,16 +647,27 @@ def reply_to(message, owner_id, client, webkey=None, inbox=None, get_file=None):
     if owner_id is None or sender.get("id") != owner_id:
         return None
     try:
-        if any(len(arg) > 256 for arg in args):
+        if command == "/ig_reject_credentials" or (command == "/link" and has_instagram_cookie(message["text"])):
+            return IG_CREDENTIAL_WARNING
+        if "ig_payload" not in message and command not in {"/ig_add", "/ig_proxy", "/ig_proxy_add"} and any(len(arg) > 256 for arg in args):
             raise ValueError("Đối số quá dài. Hãy dùng tên tài khoản.")
         if webkey is not None and command not in {"/start", "/help"}:
             denial = webkey.denial()
             if denial is not None:
                 return denial
-        ig_commands = {"/ig_queue", "/ig_add", "/ig_set", "/ig_remove", "/ig_skip_account", "/ig_next",
-                       "/ig_status", "/ig_limits"}
+        ig_commands = {
+            "/ig_queue", "/ig_add", "/ig_proxy", "/ig_proxy_add",
+            "/ig_accounts", "/ig_check", "/ig_set", "/ig_delay",
+            "/ig_remove", "/ig_skip_account", "/ig_next",
+            "/ig_run", "/ig_stop", "/ig_auto_status",
+            "/ig_status", "/ig_verify", "/ig_confirm", "/ig_limits",
+        }
         if inbox is not None and command in ig_commands:
-            return instagram_command(client, command, args, message, inbox, owner_id, get_file)
+            return instagram_command(
+                client, command, args, message, inbox, owner_id, get_file,
+                worker_manager=worker_manager, notify=notify,
+                ig_client_factory=ig_client_factory, webkey=webkey,
+            )
         return run_command(client, command, args, inbox, owner_id)
     except PRSocialAPIError as err:
         message = PR_ERRORS.get(err.code, "PR.SOCIAL đang không thể xử lý yêu cầu.")
@@ -338,9 +714,9 @@ def read_instagram_file(session, token, file_id):
                 raise ValueError("Telegram chưa tải được file danh sách.")
             for chunk in response.iter_content(4096):
                 data.extend(chunk)
-                if len(data) > 16 * 1024:
-                    raise ValueError("File danh sách cần nhỏ hơn hoặc bằng 16 KB.")
-        return instagram_names(data.decode("utf-8-sig"))
+                if len(data) > 64 * 1024:
+                    raise ValueError("File danh sách cần nhỏ hơn hoặc bằng 64 KB.")
+        return data.decode("utf-8-sig")
     except (TelegramError, requests.RequestException):
         raise ValueError("Không tải được file danh sách từ Telegram. Vui lòng thử lại.") from None
     except UnicodeDecodeError:
@@ -432,58 +808,217 @@ def activate_user(inbox, users, user_id, credentials, url):
             client.session.close()
 
 
-def user_menu(message, user_id, client, webkey, inbox, action, self_service, is_admin):
+def _menu_kw(page, activated, self_service, is_admin, inbox, user_id, worker_manager=None):
+    state = inbox.instagram_queue(user_id) if activated else {}
+    return menu_keyboard(
+        page,
+        activated,
+        self_service,
+        is_admin,
+        ig_running=bool(worker_manager and worker_manager.is_running(user_id)),
+        mode=state.get("mode", "mixed"),
+        quota=int(state.get("quota", 1)),
+        delay=int(state.get("delay", 15)),
+    )
+
+
+def _settings_text(state):
+    mode_map = {"follow": "➕ Follow", "like": "❤️ Like", "mixed": "🔀 Hỗn hợp"}
+    return (
+        "⚙️ Cấu hình xoay tài khoản Instagram\n"
+        "──────────────\n"
+        f"• Chế độ: {mode_map.get(state['mode'], state['mode'])}\n"
+        f"• Số đơn mỗi lượt: {state['quota']} đơn/tài khoản\n"
+        f"• Nghỉ giữa thao tác: ~{state['delay']} giây\n\n"
+        "Chạm các nút bên dưới để chỉnh nhanh:"
+    )
+
+
+def user_menu(message, user_id, client, webkey, inbox, action, self_service, is_admin,
+              worker_manager=None, notify=None):
     activated = client is not None
-    keyboard = menu_keyboard("menu:home", activated, self_service, is_admin)
+    home_kb = _menu_kw("menu:home", activated, self_service, is_admin, inbox, user_id, worker_manager)
     if action == "menu:id":
-        return f"Telegram ID của bạn: {user_id}", keyboard
+        return f"🪪 Telegram ID của bạn: `{user_id}`", home_kb
     if inbox.is_blocked(user_id):
         return BLOCKED_MESSAGE, []
     if action == "menu:home":
-        status = "Hồ sơ đã kích hoạt. Chọn chức năng bên dưới." if activated else "Mở mục Kích hoạt để thiết lập hồ sơ."
-        return f"PR.SOCIAL\n\n{status}", keyboard
+        if activated:
+            saved_accs = inbox.list_instagram_accounts(user_id)
+            saved_cnt = len(saved_accs)
+            ok_cnt = sum(1 for r in saved_accs if r.get("cookie") and r.get("status") != "auth_expired")
+            is_run = bool(worker_manager and worker_manager.is_running(user_id))
+            run_tag = "🟢 Đang chạy Auto IG" if is_run else "⚪️ Auto IG đang tắt"
+            text = (
+                "✨ PR.SOCIAL · Auto Instagram\n"
+                "──────────────\n"
+                f"• Trạng thái: {run_tag}\n"
+                f"• Cookie IG: {saved_cnt} tài khoản ({ok_cnt} sẵn sàng)\n\n"
+                "Chạm nút bên dưới để chạy hoặc dán `username|cookie|proxy` trực tiếp vào chat:"
+            )
+        else:
+            text = (
+                "✨ PR.SOCIAL · Auto Instagram\n"
+                "──────────────\n"
+                "🔐 Hồ sơ chưa kích hoạt.\n"
+                "Nhấn «🔑 Kích hoạt ngay» để xem hướng dẫn thiết lập."
+            )
+        return text, home_kb
     if action == "menu:help":
-        return HELP, menu_keyboard(action, activated, self_service, is_admin)
+        return HELP, _menu_kw(action, activated, self_service, is_admin, inbox, user_id, worker_manager)
     if action == "menu:profile":
-        return ACTIVATION_HELP, menu_keyboard(action, activated, self_service, is_admin)
+        if activated and self_service:
+            saved_cnt = len(inbox.list_instagram_accounts(user_id))
+            return (
+                "🔐 Hồ sơ & Bảo mật\n"
+                "──────────────\n"
+                f"• Telegram ID: `{user_id}`\n"
+                f"• Trạng thái: 🟢 Đã liên kết PR.SOCIAL & WebKey\n"
+                f"• Cookie IG đã lưu: {saved_cnt} tài khoản\n\n"
+                "Gửi `/activate <key> <token>` nếu muốn đổi thông tin, hoặc bấm «🚪 Gỡ hồ sơ» bên dưới.",
+                _menu_kw("menu:profile", activated, self_service, is_admin, inbox, user_id, worker_manager),
+            )
+        return ACTIVATION_HELP, _menu_kw("menu:profile", activated, self_service, is_admin, inbox, user_id, worker_manager)
     if not activated:
-        return ACTIVATION_HELP, keyboard
+        return ACTIVATION_HELP, home_kb
+
+    if action == "menu:logout_ask" and self_service:
+        return (
+            "⚠️ Xác nhận gỡ hồ sơ?\n\n"
+            "Thao tác này sẽ dừng Auto IG, xóa token PR.SOCIAL và toàn bộ cookie Instagram đã lưu trên bot.",
+            _menu_kw("menu:logout_ask", activated, self_service, is_admin, inbox, user_id, worker_manager),
+        )
 
     state = inbox.instagram_queue(user_id)
     assignment = state["assignment"]
-    command = MENU_COMMANDS.get(action)
-    page = "menu:instagram" if action in {"menu:next", "menu:skip_account", "menu:status", "menu:limits",
-                                         "menu:ig_accounts", "menu:ig_services"} else "menu:home"
+
     if action == "menu:instagram":
-        command, page = "/ig_queue", "menu:instagram"
-    elif action == "menu:import":
-        return ("Gửi file TXT UTF-8 hoặc dán mỗi username trên một dòng, không kèm cookie hay proxy.\n"
-                "Liên kết qua /link instagram <username> và gỡ khỏi hàng chờ qua /ig_remove <username>.",
-                menu_keyboard(action, activated, self_service, is_admin))
-    elif action == "menu:settings":
-        return (f"Chế độ hiện tại: {state['mode']} · {state['quota']} đơn/lượt.\n"
-                "Chọn bên dưới hoặc dùng /ig_set <follow|like|mixed> <số đơn mỗi lượt>.",
-                menu_keyboard(action, activated, self_service, is_admin))
-    elif mode := re.fullmatch(r"menu:mode:(follow|like|mixed)", action):
-        command, page = f"/ig_set {mode[1]} {state['quota']}", "menu:settings"
-    elif quota := re.fullmatch(r"menu:quota:([135])", action):
-        command, page = f"/ig_set {state['mode']} {quota[1]}", "menu:settings"
+        text, _, _ = _ig_queue_dashboard_text(inbox, user_id, worker_manager)
+        return text, _menu_kw("menu:instagram", activated, self_service, is_admin, inbox, user_id, worker_manager)
+
+    if action == "menu:ig_run_pick":
+        return (
+            "🚀 Khởi chạy Auto IG bằng Cookie\n"
+            "──────────────\n"
+            f"• Chế độ: {state['mode']} · {state['quota']} đơn/lượt · nghỉ ~{state['delay']}s\n\n"
+            "Chọn số lượng đơn muốn bot tự động thực hiện:",
+            _menu_kw("menu:ig_run_pick", activated, self_service, is_admin, inbox, user_id, worker_manager),
+        )
+
+    if run_m := re.fullmatch(r"menu:ig_run:([0-9]{1,5})", action):
+        count = int(run_m[1])
+        cmd_txt = "/ig_run" if count == 0 else f"/ig_run {count}"
+        reply = reply_to(dict(message, text=cmd_txt), user_id, client, webkey, inbox,
+                         worker_manager=worker_manager, notify=notify)
+        return reply, _menu_kw("menu:instagram", activated, self_service, is_admin, inbox, user_id, worker_manager)
+
+    if list_m := re.fullmatch(r"menu:ig_list(?::([1-9][0-9]{0,4}))?", action):
+        pg = int(list_m[1] or 1)
+        text, pages, has_accs = _ig_accounts_page_text(inbox, user_id, page=pg, per_page=10)
+        return text, ig_list_keyboard(min(pg, pages), pages, has_accs)
+
+    if action == "menu:ig_remove_ask":
+        return (
+            "🗑 Xác nhận xóa toàn bộ tài khoản Instagram?\n\n"
+            "Auto IG sẽ dừng và toàn bộ cookie + proxy Instagram đã lưu sẽ bị xóa khỏi bot.",
+            ig_remove_confirm_keyboard(),
+        )
+
+    if action == "menu:ig_remove_confirm":
+        reply = reply_to(dict(message, text="/ig_remove all"), user_id, client, webkey, inbox,
+                         worker_manager=worker_manager, notify=notify)
+        return reply, _menu_kw("menu:instagram", activated, self_service, is_admin, inbox, user_id, worker_manager)
+
+    if action == "menu:ig_pr":
+        try:
+            text = _ig_pr_summary_text(client, inbox, user_id)
+        except PRSocialAPIError as err:
+            text = PR_ERRORS.get(err.code, "PR.SOCIAL đang không thể xử lý yêu cầu.")
+        return text, ig_pr_keyboard()
+
+    if paged := parse_paged_menu_action(action):
+        kind, plat, pg = paged
+        plat_filter = None if plat in {"", "all"} else plat
+        try:
+            text, pages = _format_paged_list(client, kind, platform=plat_filter, page=pg)
+        except PRSocialAPIError as err:
+            text = PR_ERRORS.get(err.code, "PR.SOCIAL đang không thể xử lý yêu cầu.")
+            pages = 1
+        return text, paged_list_keyboard(kind, plat, min(pg, pages), pages)
+
+    if action == "menu:import":
+        return (
+            "📥 Nhập Cookie & Proxy Instagram\n"
+            "──────────────\n"
+            "Dán tin nhắn hoặc gửi file `.txt` UTF-8 (mỗi dòng 1 mục):\n"
+            "• Cookie: `username|cookie` hoặc `username|cookie|proxy`\n"
+            "• Proxy: `username|proxy`, `ip:port:user:pass`, `socks5://...`\n"
+            "• Xóa proxy: `username|clear`\n\n"
+            "🔒 Bot tự xóa tin nhắn chứa cookie/proxy và tự liên kết IG lên PR.SOCIAL.",
+            _menu_kw("menu:import", activated, self_service, is_admin, inbox, user_id, worker_manager),
+        )
+
+    if action == "menu:proxy":
+        return (
+            "🌐 Gắn Proxy cho Instagram\n"
+            "──────────────\n"
+            "Gửi tin nhắn hoặc file `.txt` theo dạng:\n"
+            "• `username|proxy` — gắn riêng cho từng acc\n"
+            "• mỗi dòng 1 proxy (`ip:port`, `ip:port:user:pass`, `socks5://...`) — chia đều cho các acc\n"
+            "• `username|clear` — xóa proxy của acc",
+            _menu_kw("menu:proxy", activated, self_service, is_admin, inbox, user_id, worker_manager),
+        )
+
+    if action == "menu:settings":
+        return _settings_text(state), _menu_kw("menu:settings", activated, self_service, is_admin, inbox, user_id, worker_manager)
+
+    command = MENU_COMMANDS.get(action)
+    ig_pages = {"menu:next", "menu:skip_account", "menu:status", "menu:limits", "menu:verify",
+                "menu:ig_verify_all", "menu:ig_accounts", "menu:ig_services", "menu:ig_check",
+                "menu:ig_run", "menu:ig_stop", "menu:ig_auto_status"}
+    page = "menu:instagram" if action in ig_pages else "menu:home"
+
+    if mode := re.fullmatch(r"menu:mode:(follow|like|mixed)", action):
+        command, page = f"/ig_set {mode[1]} {state['quota']} {state['delay']}", "menu:settings"
+    elif quota := re.fullmatch(r"menu:quota:(1|2|3|5|10)", action):
+        command, page = f"/ig_set {state['mode']} {quota[1]} {state['delay']}", "menu:settings"
+    elif delay_m := re.fullmatch(r"menu:delay:(5|10|15|30)", action):
+        command, page = f"/ig_delay {delay_m[1]}", "menu:settings"
     elif finish := re.fullmatch(r"menu:order:(done|skip|broken):([0-9]{1,19}):([0-9]{1,16})", action):
         current = f"{assignment['id']}:{int(assignment['expires'] * 1000)}" if assignment else ""
         if not assignment or assignment["expires"] <= time.time() or current != f"{finish[2]}:{finish[3]}":
-            return "Nút này thuộc một đơn đã hết hạn hoặc không còn được giữ.", menu_keyboard("menu:instagram", True, self_service, is_admin)
+            return (
+                "⚠️ Nút này thuộc một đơn đã hết hạn hoặc không còn được giữ.",
+                _menu_kw("menu:instagram", True, self_service, is_admin, inbox, user_id, worker_manager),
+            )
         command, page = f"/{finish[1]} {assignment['id']} {assignment['account']}", "menu:instagram"
+
     if command is None:
-        return "Mở lại menu để tiếp tục.", keyboard
-    reply = reply_to(dict(message, text=command), user_id, client, webkey, inbox)
+        return "Mở lại menu để tiếp tục.", home_kb
+
+    reply = reply_to(dict(message, text=command), user_id, client, webkey, inbox,
+                     worker_manager=worker_manager, notify=notify)
+    if page == "menu:settings":
+        new_state = inbox.instagram_queue(user_id)
+        return _settings_text(new_state), _menu_kw("menu:settings", activated, self_service, is_admin, inbox, user_id, worker_manager)
+    if action in {"menu:ig_auto_status", "menu:ig_stop"}:
+        return reply, ig_status_keyboard(bool(worker_manager and worker_manager.is_running(user_id)))
     if action == "menu:next":
         assignment = inbox.instagram_queue(user_id)["assignment"]
-        if assignment and assignment["reply"] in reply:
+        if reply and assignment and assignment["reply"] in reply:
             return reply, order_buttons(assignment)
-    return reply, menu_keyboard(page, activated, self_service, is_admin)
+        return reply, auto_next_keyboard()
+    return reply, _menu_kw(page, activated, self_service, is_admin, inbox, user_id, worker_manager)
 
 
-def process_users(inbox, token, users, self_service_url=None, admin_id=None):
+def _make_notifier(token, user_id):
+    def _notify(text):
+        with requests.Session() as notify_session:
+            send_reply(notify_session, token, {"chat": {"id": user_id}}, text)
+    return _notify
+
+
+def process_users(inbox, token, users, self_service_url=None, admin_id=None, worker_manager=None):
     with requests.Session() as session:
         while (job := inbox.take()) is not None:
             update_id, user_id, message = job
@@ -508,10 +1043,27 @@ def process_users(inbox, token, users, self_service_url=None, admin_id=None):
                     send_reply(session, token, message, text, keyboard=keyboard,
                                edit_id=callback["message_id"] if callback else None)
                     continue
+                if self_service_url and (command == "/logout" or action == "menu:logout_confirm"):
+                    if worker_manager is not None:
+                        worker_manager.stop(user_id)
+                    inbox.delete_profile(user_id)
+                    popped = users.pop(user_id, None)
+                    if popped is not None and popped[0] is not None:
+                        popped[0].session.close()
+                    logout_msg = "🚪 Đã gỡ thông tin xác thực và xóa dữ liệu tài khoản khỏi bot."
+                    if menu_callback:
+                        kb = menu_keyboard("menu:home", False, True, user_id == admin_id)
+                        send_reply(session, token, message, logout_msg, keyboard=kb, edit_id=menu_callback["message_id"])
+                    else:
+                        send_reply(session, token, message, logout_msg)
+                    continue
                 if menu_callback or command in {"/start", "/menu"}:
-                    text, keyboard = user_menu(message, user_id, client, webkey, inbox, action,
-                                               bool(self_service_url), user_id == admin_id)
-                    edit_id = menu_callback["message_id"] if menu_callback and action in MENU_PAGES else None
+                    text, keyboard = user_menu(
+                        message, user_id, client, webkey, inbox, action,
+                        bool(self_service_url), user_id == admin_id,
+                        worker_manager=worker_manager, notify=_make_notifier(token, user_id),
+                    )
+                    edit_id = menu_callback["message_id"] if menu_callback and is_editable_menu_action(action) else None
                     send_reply(session, token, message, text, keyboard=keyboard, edit_id=edit_id)
                     continue
                 if self_service_url and command == "/activate":
@@ -523,25 +1075,37 @@ def process_users(inbox, token, users, self_service_url=None, admin_id=None):
                     reply = activate_user(inbox, users, user_id, message.pop("activation", None), self_service_url)
                     if not deleted:
                         reply += " Bạn hãy xóa tin nhắn kích hoạt trong chat."
-                elif self_service_url and command == "/logout":
-                    inbox.delete_profile(user_id)
-                    if users.pop(user_id, None) is not None:
-                        client.session.close()
-                    reply = "Đã gỡ thông tin xác thực của bạn khỏi bot."
                 elif command != "/id" and inbox.is_blocked(user_id):
                     reply = BLOCKED_MESSAGE
                 elif self_service_url and client is None and command != "/id":
                     reply = ACTIVATION_HELP
                 else:
-                    reply = reply_to(message, user_id if client is not None else None, client, webkey,
-                                     inbox, lambda file_id: read_instagram_file(session, token, file_id))
+                    delete_id = message.pop("delete_message_id", None)
+                    if delete_id:
+                        try:
+                            telegram(session, token, "deleteMessage", chat_id=user_id, message_id=delete_id)
+                        except TelegramError:
+                            pass
+                    reply = reply_to(
+                        message, user_id if client is not None else None, client, webkey,
+                        inbox, lambda file_id: read_instagram_file(session, token, file_id),
+                        worker_manager=worker_manager, notify=_make_notifier(token, user_id),
+                    )
                     if self_service_url and command in {"/start", "/help"}:
                         reply += "\n\n" + ACTIVATION_HELP
+                if command in {"/ig_auto_status", "/ig_run", "/ig_stop"} and reply:
+                    send_reply(
+                        session, token, message, reply,
+                        keyboard=ig_status_keyboard(bool(worker_manager and worker_manager.is_running(user_id))),
+                    )
+                    continue
                 if command == "/ig_next" and reply:
                     assignment = inbox.instagram_queue(user_id)["assignment"]
                     if assignment and assignment["reply"] in reply:
                         send_reply(session, token, message, reply, keyboard=order_buttons(assignment))
                         continue
+                    send_reply(session, token, message, reply, keyboard=auto_next_keyboard())
+                    continue
                 send_reply(session, token, message, reply)
             except Exception:
                 print(f"Lỗi xử lý cập nhật Telegram #{update_id}.", flush=True)
@@ -550,9 +1114,30 @@ def process_users(inbox, token, users, self_service_url=None, admin_id=None):
                 inbox.finish(update_id, user_id)
 
 
+def sync_bot_commands(session, token):
+    commands = [
+        {"command": "start", "description": "Mở bảng điều khiển Auto Instagram"},
+        {"command": "ig_run", "description": "Bật Auto Instagram bằng cookie"},
+        {"command": "ig_stop", "description": "Dừng Auto Instagram"},
+        {"command": "ig_auto_status", "description": "Xem tiến độ Auto Instagram"},
+        {"command": "ig_next", "description": "Chạy nhanh 1 đơn Instagram"},
+        {"command": "ig_accounts", "description": "Danh sách cookie & proxy IG"},
+        {"command": "ig_check", "description": "Kiểm tra cookie Instagram"},
+        {"command": "help", "description": "Hướng dẫn sử dụng"},
+    ]
+    try:
+        telegram(session, token, "setMyCommands", commands=commands)
+    except TelegramError:
+        pass
+
+
 def poll_multiuser(session, token, users, inbox, self_service_url=None, admin_id=None):
+    worker_manager = InstagramWorkerManager()
     with ThreadPoolExecutor(max_workers=4) as workers:
-        running = [workers.submit(process_users, inbox, token, users, self_service_url, admin_id) for _ in range(4)]
+        running = [
+            workers.submit(process_users, inbox, token, users, self_service_url, admin_id, worker_manager)
+            for _ in range(4)
+        ]
         try:
             while True:
                 for worker in running:
@@ -565,7 +1150,14 @@ def poll_multiuser(session, token, users, inbox, self_service_url=None, admin_id
                 updates = get_updates(session, token, inbox.offset(), limit, with_callbacks=True)
                 inbox.add(updates, users, bool(self_service_url), admin_id)
         finally:
+            worker_manager.stop_all()
             inbox.stop()
+
+
+def open_queue(default_path):
+    path = Path(os.getenv("TELEGRAM_QUEUE_DB") or default_path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return UpdateQueue(path)
 
 
 def run_multiuser(token, users_path, self_service=False):
@@ -575,19 +1167,18 @@ def run_multiuser(token, users_path, self_service=False):
         raise SystemExit("TELEGRAM_ADMIN_ID phải là Telegram ID dạng số nguyên dương.")
     admin_id = int(admin) if admin else None
     default_queue = Path(users_path).with_name("telegram_queue.sqlite3") if users_path else Path("bot-data/telegram_queue.sqlite3")
-    queue_path = Path(os.getenv("TELEGRAM_QUEUE_DB") or default_queue)
     users = {}
     inbox = None
     try:
         verify_endpoint(url)
-        queue_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        inbox = UpdateQueue(queue_path)
+        inbox = open_queue(default_queue)
         profiles = inbox.profiles() if self_service else load_users(users_path)
         for user_id, (api_token, key) in profiles.items():
             client = PRSocialClient(api_token)
             users[user_id] = (client, WebKeyGate(client.session, url, key, user_id))
         print(f"Bot nhiều người đang chạy với {len(users)} hồ sơ.", flush=True)
         with requests.Session() as session:
+            sync_bot_commands(session, token)
             poll_multiuser(session, token, users, inbox, url if self_service else None, admin_id)
     except ValueError as err:
         raise SystemExit(str(err)) from None
@@ -640,7 +1231,19 @@ def main():
             print("Xác thực WebKey đã bật.", flush=True)
         print("Bot đang chạy. Gửi /start trong chat riêng." if owner_id else
               "Chế độ thiết lập. Gửi /id trong chat riêng để lấy TELEGRAM_OWNER_ID.", flush=True)
-        poll(session, token, owner_id, client, webkey)
+        if owner_id is None:
+            poll(session, token, None, client)
+            return
+        try:
+            inbox = open_queue("bot-data/telegram_queue.sqlite3")
+        except (OSError, sqlite3.Error):
+            raise SystemExit("Kiểm tra đường dẫn SQLite của bot.") from None
+        try:
+            sync_bot_commands(session, token)
+            poll_multiuser(session, token, {owner_id: (client, webkey)}, inbox)
+        finally:
+            inbox.close()
+            client.session.close()
 
 
 def stop_bot(_signum, _frame):

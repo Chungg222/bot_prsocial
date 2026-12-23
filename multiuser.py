@@ -9,7 +9,20 @@ from pathlib import Path
 from threading import Condition
 
 
+from ig_engine import looks_like_proxy_batch
+
+
+IG_CREDENTIAL_WARNING = ("Không gửi cookie hoặc proxy vào lệnh /link. "
+                         "Dùng /ig_add username|cookie|proxy hoặc /ig_proxy username|proxy.")
+
+
+def has_instagram_cookie(text):
+    return bool(re.search(r"(?<![a-z0-9_])(?:sessionid|csrftoken|ds_user_id)\s*=", text, re.I))
+
+
 def instagram_names(text):
+    if has_instagram_cookie(text):
+        raise ValueError(IG_CREDENTIAL_WARNING)
     names = [line.strip().removeprefix("@").lower() for line in text.splitlines() if line.strip()]
     if not names or len(names) > 500 or any(not re.fullmatch(r"[a-z0-9._]{1,30}", name) for name in names):
         raise ValueError("Danh sách cần từ 1 đến 500 dòng, mỗi dòng chỉ gồm một tên Instagram.")
@@ -66,10 +79,21 @@ class UpdateQueue:
             );
             CREATE TABLE IF NOT EXISTS blocked_users (user_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS instagram_queue (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS instagram_accounts (
+                user_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                cookie TEXT NOT NULL,
+                proxy TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'ok',
+                last_error TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (user_id, username)
+            );
         """)
         self.condition = Condition()
         self.running_users = set()
         self.activations = {}
+        self.ig_payloads = {}
         self.stopping = False
 
     def profiles(self):
@@ -95,16 +119,150 @@ class UpdateQueue:
         with self.condition, self.db:
             self.db.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
             self.db.execute("DELETE FROM instagram_queue WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM instagram_accounts WHERE user_id = ?", (user_id,))
 
     def instagram_queue(self, user_id):
         with self.condition:
             row = self.db.execute("SELECT state FROM instagram_queue WHERE user_id = ?", (user_id,)).fetchone()
-        return json.loads(row[0]) if row else {"accounts": [], "quota": 1, "issued": 0, "mode": "mixed",
-                                                "next_action": "like", "assignment": None}
+        state = json.loads(row[0]) if row else {}
+        defaults = {"accounts": [], "quota": 1, "issued": 0, "mode": "mixed",
+                    "next_action": "like", "assignment": None, "delay": 15}
+        for key, value in defaults.items():
+            state.setdefault(key, value)
+        return state
 
     def save_instagram_queue(self, user_id, state):
         with self.condition, self.db:
             self.db.execute("INSERT OR REPLACE INTO instagram_queue VALUES (?, ?)", (user_id, json.dumps(state)))
+
+    def save_instagram_accounts(self, user_id, items):
+        now = int(time.time())
+        with self.condition, self.db:
+            for item in items:
+                username = item["username"].strip().removeprefix("@").lower()
+                cookie = item["cookie"].strip()
+                proxy = item.get("proxy", "").strip()
+                existing = self.db.execute(
+                    "SELECT proxy FROM instagram_accounts WHERE user_id = ? AND username = ?",
+                    (user_id, username),
+                ).fetchone()
+                if existing and not proxy:
+                    proxy = existing[0] or ""
+                self.db.execute(
+                    """INSERT INTO instagram_accounts (user_id, username, cookie, proxy, status, last_error, updated_at)
+                       VALUES (?, ?, ?, ?, 'ok', '', ?)
+                       ON CONFLICT(user_id, username) DO UPDATE SET
+                           cookie = excluded.cookie,
+                           proxy = excluded.proxy,
+                           status = 'ok',
+                           last_error = '',
+                           updated_at = excluded.updated_at""",
+                    (user_id, username, cookie, proxy, now),
+                )
+
+    def get_instagram_account(self, user_id, username):
+        clean = username.strip().removeprefix("@").lower()
+        with self.condition:
+            row = self.db.execute(
+                """SELECT username, cookie, proxy, status, last_error, updated_at
+                   FROM instagram_accounts WHERE user_id = ? AND username = ?""",
+                (user_id, clean),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "username": row[0],
+            "cookie": row[1],
+            "proxy": row[2],
+            "status": row[3],
+            "last_error": row[4],
+            "updated_at": row[5],
+        }
+
+    def list_instagram_accounts(self, user_id):
+        with self.condition:
+            rows = self.db.execute(
+                """SELECT username, cookie, proxy, status, last_error, updated_at
+                   FROM instagram_accounts WHERE user_id = ? ORDER BY username""",
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "username": row[0],
+                "cookie": row[1],
+                "proxy": row[2],
+                "status": row[3],
+                "last_error": row[4],
+                "updated_at": row[5],
+            }
+            for row in rows
+        ]
+
+    def update_instagram_account_cookie(self, user_id, username, cookie):
+        clean = username.strip().removeprefix("@").lower()
+        with self.condition, self.db:
+            self.db.execute(
+                "UPDATE instagram_accounts SET cookie = ?, updated_at = ? WHERE user_id = ? AND username = ?",
+                (cookie.strip(), int(time.time()), user_id, clean),
+            )
+
+    def set_instagram_account_status(self, user_id, username, status, last_error=""):
+        clean = username.strip().removeprefix("@").lower()
+        with self.condition, self.db:
+            self.db.execute(
+                "UPDATE instagram_accounts SET status = ?, last_error = ?, updated_at = ? WHERE user_id = ? AND username = ?",
+                (status, (last_error or "")[:200], int(time.time()), user_id, clean),
+            )
+
+    def set_instagram_proxies(self, user_id, targeted, pool, target_order=None):
+        now = int(time.time())
+        with self.condition, self.db:
+            existing = [
+                row[0] for row in self.db.execute(
+                    "SELECT username FROM instagram_accounts WHERE user_id = ? ORDER BY username", (user_id,)
+                ).fetchall()
+            ]
+            existing_set = set(existing)
+            ordered = [u for u in (target_order or []) if u in existing_set]
+            for u in existing:
+                if u not in ordered:
+                    ordered.append(u)
+
+            updated = 0
+            missing = []
+            for uname, proxy in targeted.items():
+                clean = uname.strip().removeprefix("@").lower()
+                if clean not in existing_set:
+                    missing.append(clean)
+                    continue
+                self.db.execute(
+                    "UPDATE instagram_accounts SET proxy = ?, updated_at = ? WHERE user_id = ? AND username = ?",
+                    (proxy, now, user_id, clean),
+                )
+                updated += 1
+
+            if pool and ordered:
+                targets = [u for u in ordered if u not in targeted] or ordered
+                for idx, uname in enumerate(targets):
+                    proxy = pool[idx % len(pool)]
+                    self.db.execute(
+                        "UPDATE instagram_accounts SET proxy = ?, updated_at = ? WHERE user_id = ? AND username = ?",
+                        (proxy, now, user_id, uname),
+                    )
+                    updated += 1
+            return updated, missing
+
+    def remove_instagram_account(self, user_id, username):
+        clean = username.strip().removeprefix("@").lower()
+        with self.condition, self.db:
+            if clean == "all":
+                cur = self.db.execute("DELETE FROM instagram_accounts WHERE user_id = ?", (user_id,))
+                return cur.rowcount
+            cur = self.db.execute(
+                "DELETE FROM instagram_accounts WHERE user_id = ? AND username = ?",
+                (user_id, clean),
+            )
+            return cur.rowcount
 
     def is_blocked(self, user_id):
         with self.condition:
@@ -152,15 +310,33 @@ class UpdateQueue:
                 user_id = message.get("from", {}).get("id")
                 if chat.get("type") != "private" or user_id is None or chat.get("id") != user_id:
                     continue
-                text = message.get("text", "").strip()
+                text = (message.get("text") or message.get("caption") or "").strip()
                 document = message.get("document", {})
                 file_id = document.get("file_id") if document.get("file_name", "").lower().endswith(".txt") else None
                 looks_like_names = (
                     (re.fullmatch(r"@?[a-zA-Z0-9._]{1,30}", text) and not text.isdecimal())
                     or "\n" in text or re.match(r"@?[a-zA-Z0-9._]{1,30}\|", text)
                 )
-                if file_id or (user_id in users and not text.startswith("/") and looks_like_names):
+                first_cmd = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
+                if file_id:
+                    if first_cmd in {"/ig_proxy", "/ig_proxy_add"}:
+                        text = "/ig_proxy"
+                    else:
+                        text = "/ig_add"
+                elif has_instagram_cookie(text) and not first_cmd.startswith("/activate"):
+                    if first_cmd == "/link":
+                        text = "/ig_reject_credentials"
+                    elif first_cmd == "/ig_add":
+                        pass
+                    elif not text.startswith("/") and ("|" in text or "\n" in text):
+                        text = f"/ig_add {text}"
+                    else:
+                        text = "/ig_reject_credentials"
+                elif user_id in users and not text.startswith("/") and looks_like_proxy_batch(text):
+                    text = f"/ig_proxy {text}"
+                elif user_id in users and not text.startswith("/") and looks_like_names:
                     text = f"/ig_add {text}"
+
                 parts = text.split(maxsplit=1)
                 if not parts or not parts[0].startswith("/"):
                     continue
@@ -175,22 +351,42 @@ class UpdateQueue:
                 if activation:
                     command_message["text"] = "/activate"
                     command_message["message_id"] = message.get("message_id")
+                payload_secret = None
                 if command == "/ig_add":
                     command_message["text"] = "/ig_add"
                     if file_id:
                         command_message["ig_file"] = file_id
+                        command_message["delete_message_id"] = message.get("message_id")
                     else:
-                        try:
-                            command_message["ig_names"] = instagram_names(parts[1] if len(parts) > 1 else "")
-                        except ValueError:
-                            command_message["ig_names"] = []
+                        raw_body = parts[1] if len(parts) > 1 else ""
+                        if has_instagram_cookie(raw_body) or "|" in raw_body:
+                            payload_secret = raw_body
+                            command_message["delete_message_id"] = message.get("message_id")
+                        else:
+                            try:
+                                command_message["ig_names"] = instagram_names(raw_body)
+                            except ValueError:
+                                command_message["ig_names"] = []
+                elif command in {"/ig_proxy", "/ig_proxy_add"}:
+                    command_message["text"] = "/ig_proxy"
+                    if file_id:
+                        command_message["ig_proxy_file"] = file_id
+                        command_message["delete_message_id"] = message.get("message_id")
+                    else:
+                        raw_body = parts[1] if len(parts) > 1 else ""
+                        if raw_body:
+                            payload_secret = raw_body
+                            command_message["delete_message_id"] = message.get("message_id")
                 if callback:
                     field = "admin_callback" if is_admin_callback else "menu_callback"
                     command_message[field] = {"id": callback["id"], "data": data, "message_id": source["message_id"]}
                 inserted = self.db.execute("INSERT OR IGNORE INTO pending VALUES (?, ?, ?)",
                                            (update["update_id"], user_id, json.dumps(command_message)))
-                if activation and inserted.rowcount:
-                    self.activations[update["update_id"]] = parts[1] if len(parts) == 2 else ""
+                if inserted.rowcount:
+                    if activation:
+                        self.activations[update["update_id"]] = parts[1] if len(parts) == 2 else ""
+                    if payload_secret is not None:
+                        self.ig_payloads[update["update_id"]] = payload_secret
             self.db.execute("INSERT OR REPLACE INTO telegram_offset VALUES (1, ?, ?)",
                             (max(item["update_id"] for item in updates) + 1, int(time.time())))
             self.condition.notify_all()
@@ -205,6 +401,8 @@ class UpdateQueue:
                         message = json.loads(message)
                         if update_id in self.activations:
                             message["activation"] = self.activations.pop(update_id)
+                        if update_id in self.ig_payloads:
+                            message["ig_payload"] = self.ig_payloads.pop(update_id)
                         return update_id, user_id, message
                 self.condition.wait()
         return None

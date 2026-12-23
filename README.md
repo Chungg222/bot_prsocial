@@ -136,27 +136,20 @@ Hàng đợi dùng SQLite trong `bot-data`. Giữ thư mục này khi cập nh�
 
 WebKey có giới hạn mặc định 300 lượt gọi API trong 15 phút trên mỗi IP. Bot lưu kết quả xác thực tối đa 60 giây cho từng người. Khi nhiều người hoạt động liên tục cùng lúc, giới hạn của WebKey có thể làm lệnh phải đợi đến lượt xác thực tiếp theo.
 
-## Nhận và xử lý nhiệm vụ
+## Tự động làm nhiệm vụ Instagram bằng Cookie & PR.SOCIAL API
 
-1. Gửi `/start` để xem lệnh. Gửi `/accounts` để xem tài khoản đã liên kết hoặc `/link tiktok ten_tai_khoan` để liên kết tài khoản.
-2. Gửi `/services tiktok` để xem mã dịch vụ, số nhiệm vụ và mức thưởng dự kiến. Dùng mã trong kết quả, ví dụ `/take 12 ten_tai_khoan`.
-3. Mở link bot gửi và thực hiện đúng thao tác trên tài khoản đã chọn. Sao chép lệnh `/done` trong phản hồi rồi gửi lại sau khi làm xong. Dùng `/skip` nếu muốn bỏ qua hoặc `/broken` khi link hỏng.
+Mở `/start` hoặc `/menu` để điều khiển trực tiếp qua nút bấm (**Bật Auto IG**, **Chạy 1 đơn**, **Đội hình IG**, **Cookie & Proxy**, **Cấu hình Auto**, **Dịch vụ & Acc PR**).
 
-PR.SOCIAL giữ mỗi nhiệm vụ trong 600 giây. Nếu bot báo giới hạn hoặc hết đơn, đợi hết thời gian hiển thị rồi gửi lại lệnh nhận nhiệm vụ. Một số nhiệm vụ Instagram cần PR.SOCIAL kiểm tra trước khi ghi nhận thưởng. Các lệnh xác nhận và trả nhiệm vụ dùng ID và tên tài khoản trong tin nhắn nên vẫn sử dụng được sau khi khởi động lại bot nếu nhiệm vụ còn hạn.
+1. **Nạp tài khoản & Cookie**: Dán trực tiếp hoặc gửi file `.txt` UTF-8 (tối đa 64 KB) theo dạng `username|cookie|proxy` (mỗi dòng 1 acc, proxy không bắt buộc). Bot tự xóa tin nhắn chứa cookie trong chat và tự liên kết tài khoản Instagram lên PR.SOCIAL.
+2. **Gắn Proxy**: Dán hoặc gửi file `.txt` dạng `username|proxy`, mỗi dòng 1 proxy (`ip:port`, `ip:port:user:pass`, `socks5://...`), hoặc `username|clear` để gỡ proxy.
+3. **Chạy tự động**: Bấm **Bật Auto IG** (hoặc gửi `/ig_run [số_đơn]`) để worker chạy nền nhận đơn Instagram Follow/Like từ PR.SOCIAL, tự thực thi qua `ig_engine.py` (`curl_cffi` trong Docker hoặc fallback `requests`), tự xử lý xác minh `account_not_confirmed`, tự báo `/check` · `/cancel` · `/ignore`, và hiển thị đếm ngược cooldown + lỗi gần nhất trong tiến độ.
+4. **Lệnh nhanh**: `/ig_run [số_đơn]`, `/ig_stop`, `/ig_auto_status`, `/ig_next`, `/ig_check [user]`, `/ig_verify [user|all]`, `/ig_accounts`, `/ig_set <follow|like|mixed> <đơn/lượt> [nghỉ_giây]`.
 
-### Hàng chờ Instagram
+Nhận đơn và báo kết quả luôn dùng **PR.SOCIAL Public API v1 chính thức** (`https://api.pr.social/api/v1`: `/getOrder`, `/getOrders`, `/check`, `/report`, `/accounts/confirm`, `/ignore`, `/cancel`), không dùng API web nội bộ `https://pr.social/api/tasks/*` của `backup_v16.py`. File `backup_v16.py` chỉ là tài liệu tham khảo cho phần tự động thao tác trên Instagram.
 
-Mở `/start` hoặc `/menu` trong chế độ nhiều người, chọn **Instagram** để nhận đơn, nhập tài khoản, đổi chế độ và xem trạng thái. Sau khi nhận đơn, dùng **Mở link nhiệm vụ**, thực hiện thao tác trên tài khoản đã chọn rồi bấm **Đã làm xong**. Mỗi nút xác nhận gắn với đơn đang hiển thị.
+Nếu Instagram ngưng REST Like endpoint, `ig_engine.py` tự dự phòng bằng cách bấm Like trên DOM qua Camoufox (tương tự cách `backup_v16.py` điều khiển trình duyệt). Tính năng này là tùy chọn: cài thêm `pip install -U camoufox[geoip] && camoufox fetch` trên máy chạy bot; khi chưa cài, bot báo rõ lỗi thay vì im lặng bỏ qua.
 
-Trong chế độ nhiều người, gửi file `.txt` UTF-8 tối đa 16 KB, dán danh sách vào chat riêng hoặc dùng `/ig_add <username>`. Mỗi dòng chỉ ghi một username Instagram (có thể có dấu `@`); không gửi cookie hay proxy. Bot bỏ qua tên trùng trong danh sách và lưu tối đa 500 tài khoản cho mỗi Telegram ID. Tài khoản cần được liên kết với key PR.SOCIAL của người dùng qua `/link instagram <username>` trước khi nhận đơn.
-
-- `/ig_queue` xem tài khoản tiếp theo và cấu hình hiện tại.
-- `/ig_set follow 3` đặt ba nhiệm vụ Follow mỗi lượt. Dùng `like` hoặc `tym` để Thả tim, hoặc `mixed` để xen kẽ hai loại khi có đơn. Các lựa chọn này cũng có trong menu **Cấu hình lượt**.
-- `/ig_next` nhận một đơn để tự thao tác trong Instagram. Bot giữ đơn này cho tới khi bạn gửi `/done`, `/skip`, `/broken` hoặc đơn hết hạn. Khi đủ số đơn đã nhận trong lượt, bot chuyển tài khoản đó xuống cuối hàng. Hết một vòng, hàng chờ quay lại tài khoản đầu tiên.
-- `/ig_skip_account` chuyển sang tài khoản sau khi bạn đã xử lý đơn đang giữ. `/ig_remove <username>` gỡ tài khoản khỏi hàng chờ.
-- `/ig_status [username]` xem trạng thái xác minh, `/ig_limits [username]` xem hạn mức Like và Follow theo giờ, ngày và số giây cần chờ. Khi bỏ username, bot dùng tài khoản đầu hàng.
-
-Bot lưu hàng chờ cùng hồ sơ của từng người trong SQLite. Giữ file SQLite trên ổ lưu bền khi cập nhật app.
+Bot lưu hàng chờ, cookie/proxy Instagram và hồ sơ từng người trong SQLite (`bot-data/telegram_queue.sqlite3`). Giữ thư mục `bot-data` trên ổ lưu bền khi cập nhật container.
 
 ## Kiểm thử cục bộ
 
