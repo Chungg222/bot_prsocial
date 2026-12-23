@@ -12,8 +12,8 @@ from threading import Condition
 from ig_engine import looks_like_proxy_batch
 
 
-IG_CREDENTIAL_WARNING = ("Không gửi cookie hoặc proxy vào lệnh /link. "
-                         "Dùng /ig_add username|cookie|proxy hoặc /ig_proxy username|proxy.")
+IG_CREDENTIAL_WARNING = ("Không nhập cookie vào lệnh này. "
+                         "Gửi username|cookie|proxy hoặc file .txt để bot tự thêm và xác minh.")
 
 
 def has_instagram_cookie(text):
@@ -89,6 +89,23 @@ class UpdateQueue:
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, username)
             );
+            CREATE TABLE IF NOT EXISTS instagram_onboarding (
+                user_id INTEGER NOT NULL, username TEXT NOT NULL, state TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '', next_check INTEGER,
+                PRIMARY KEY (user_id, username)
+            );
+            CREATE INDEX IF NOT EXISTS instagram_onboarding_due ON instagram_onboarding(next_check);
+            INSERT OR IGNORE INTO instagram_onboarding (user_id, username, state, next_check)
+                SELECT user_id, username, 'pending', 0 FROM instagram_accounts;
+            INSERT OR IGNORE INTO instagram_onboarding (user_id, username, state, next_check)
+                SELECT q.user_id, a.value, 'pending', 0
+                FROM instagram_queue AS q, json_each(q.state, '$.accounts') AS a;
+            CREATE TABLE IF NOT EXISTS deputy_admin (
+                id INTEGER PRIMARY KEY CHECK (id = 1), admin_id INTEGER NOT NULL, user_id INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS broadcast_drafts (
+                user_id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL, text TEXT NOT NULL
+            );
         """)
         self.condition = Condition()
         self.running_users = set()
@@ -110,9 +127,13 @@ class UpdateQueue:
         with self.condition, self.db:
             if self.is_blocked(user_id):
                 return False
+            previous = self.db.execute("SELECT api_token FROM profiles WHERE user_id = ?", (user_id,)).fetchone()
             self.db.execute("""INSERT INTO profiles VALUES (?, ?, ?)
                                ON CONFLICT(user_id) DO UPDATE SET api_token = excluded.api_token,
-                               webkey = excluded.webkey""", (user_id, token, key))
+                                webkey = excluded.webkey""", (user_id, token, key))
+            if previous and previous[0] != token:
+                self.db.execute("""UPDATE instagram_onboarding SET state = 'pending', detail = '', next_check = 0
+                                   WHERE user_id = ?""", (user_id,))
             return True
 
     def delete_profile(self, user_id):
@@ -120,6 +141,7 @@ class UpdateQueue:
             self.db.execute("DELETE FROM profiles WHERE user_id = ?", (user_id,))
             self.db.execute("DELETE FROM instagram_queue WHERE user_id = ?", (user_id,))
             self.db.execute("DELETE FROM instagram_accounts WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM instagram_onboarding WHERE user_id = ?", (user_id,))
 
     def instagram_queue(self, user_id):
         with self.condition:
@@ -135,9 +157,22 @@ class UpdateQueue:
         with self.condition, self.db:
             self.db.execute("INSERT OR REPLACE INTO instagram_queue VALUES (?, ?)", (user_id, json.dumps(state)))
 
-    def save_instagram_accounts(self, user_id, items):
+    def save_instagram_accounts(self, user_id, items, *, enroll=None):
         now = int(time.time())
         with self.condition, self.db:
+            if enroll is not None:
+                state = self.instagram_queue(user_id)
+                fresh = [name for name in enroll if name not in state["accounts"]]
+                if len(state["accounts"]) + len(fresh) > 500:
+                    raise ValueError("Hàng chờ chứa tối đa 500 tài khoản Instagram.")
+                state["accounts"].extend(fresh)
+                self.db.execute("INSERT OR REPLACE INTO instagram_queue VALUES (?, ?)", (user_id, json.dumps(state)))
+                self.db.executemany(
+                    """INSERT INTO instagram_onboarding (user_id, username, state, next_check)
+                       VALUES (?, ?, 'pending', 0) ON CONFLICT(user_id, username) DO UPDATE
+                       SET state = 'pending', detail = '', next_check = 0""",
+                    [(user_id, name) for name in enroll],
+                )
             for item in items:
                 username = item["username"].strip().removeprefix("@").lower()
                 cookie = item["cookie"].strip()
@@ -159,6 +194,31 @@ class UpdateQueue:
                            updated_at = excluded.updated_at""",
                     (user_id, username, cookie, proxy, now),
                 )
+            self.condition.notify_all()
+            return len(fresh) if enroll is not None else None
+
+    def instagram_onboarding(self, user_id):
+        with self.condition:
+            return {name: (state, detail) for name, state, detail in self.db.execute(
+                "SELECT username, state, detail FROM instagram_onboarding WHERE user_id = ?", (user_id,)
+            )}
+
+    def set_instagram_onboarding(self, user_id, username, state, detail, delay):
+        next_check = int(time.time()) + delay if delay is not None else None
+        with self.condition, self.db:
+            updated = self.db.execute(
+                """UPDATE instagram_onboarding SET state = ?, detail = ?, next_check = ?
+                   WHERE user_id = ? AND username = ?""",
+                (state, detail, next_check, user_id, username),
+            )
+            self.condition.notify_all()
+            return bool(updated.rowcount)
+
+    def defer_instagram_onboarding(self, user_id, delay):
+        until = int(time.time()) + delay
+        with self.condition, self.db:
+            self.db.execute("UPDATE instagram_onboarding SET next_check = ? WHERE user_id = ? AND next_check < ?",
+                            (until, user_id, until))
 
     def get_instagram_account(self, user_id, username):
         clean = username.strip().removeprefix("@").lower()
@@ -256,8 +316,10 @@ class UpdateQueue:
         clean = username.strip().removeprefix("@").lower()
         with self.condition, self.db:
             if clean == "all":
+                self.db.execute("DELETE FROM instagram_onboarding WHERE user_id = ?", (user_id,))
                 cur = self.db.execute("DELETE FROM instagram_accounts WHERE user_id = ?", (user_id,))
                 return cur.rowcount
+            self.db.execute("DELETE FROM instagram_onboarding WHERE user_id = ? AND username = ?", (user_id, clean))
             cur = self.db.execute(
                 "DELETE FROM instagram_accounts WHERE user_id = ? AND username = ?",
                 (user_id, clean),
@@ -272,12 +334,53 @@ class UpdateQueue:
         with self.condition:
             return {user_id for (user_id,) in self.db.execute("SELECT user_id FROM blocked_users")}
 
-    def set_blocked(self, user_id, blocked):
+    def set_blocked(self, user_id, blocked, *, actor_id=None, admin_id=None):
         with self.condition, self.db:
+            if actor_id is not None and (
+                not self.is_admin(actor_id, admin_id) or user_id in {admin_id, self.deputy_admin_id(admin_id)}
+            ):
+                return False
             if blocked:
                 self.db.execute("INSERT OR IGNORE INTO blocked_users VALUES (?)", (user_id,))
             else:
                 self.db.execute("DELETE FROM blocked_users WHERE user_id = ?", (user_id,))
+            return True
+
+    def deputy_admin_id(self, admin_id):
+        with self.condition:
+            row = self.db.execute("SELECT user_id FROM deputy_admin WHERE id = 1 AND admin_id = ?", (admin_id,)).fetchone()
+            return row[0] if row else None
+
+    def is_admin(self, user_id, admin_id):
+        return admin_id is not None and (user_id == admin_id or user_id == self.deputy_admin_id(admin_id))
+
+    def set_deputy_admin(self, actor_id, admin_id, deputy_id):
+        with self.condition, self.db:
+            if admin_id is None or actor_id != admin_id or deputy_id == admin_id:
+                return False
+            if deputy_id is not None and self.is_blocked(deputy_id):
+                return False
+            old_deputy = self.deputy_admin_id(admin_id)
+            self.db.execute("DELETE FROM deputy_admin")
+            if deputy_id is not None:
+                self.db.execute("INSERT INTO deputy_admin VALUES (1, ?, ?)", (admin_id, deputy_id))
+            if old_deputy is not None and old_deputy != deputy_id:
+                self.db.execute("DELETE FROM broadcast_drafts WHERE user_id = ?", (old_deputy,))
+            return True
+
+    def save_broadcast(self, user_id, draft_id, text):
+        with self.condition, self.db:
+            self.db.execute("INSERT OR REPLACE INTO broadcast_drafts VALUES (?, ?, ?)", (user_id, draft_id, text))
+
+    def take_broadcast(self, user_id, draft_id, admin_id):
+        with self.condition, self.db:
+            if not self.is_admin(user_id, admin_id):
+                return None
+            row = self.db.execute("SELECT text FROM broadcast_drafts WHERE user_id = ? AND draft_id = ?",
+                                  (user_id, draft_id)).fetchone()
+            if row:
+                self.db.execute("DELETE FROM broadcast_drafts WHERE user_id = ?", (user_id,))
+            return row[0] if row else None
 
     def offset(self):
         with self.condition:
@@ -303,7 +406,7 @@ class UpdateQueue:
                     data = callback.get("data", "")
                     is_admin_callback = data.startswith("admin:")
                     if (chat.get("type") != "private" or sender.get("id") is None or chat.get("id") != sender["id"]
-                            or not (data.startswith("menu:") or (is_admin_callback and sender["id"] == admin_id))):
+                             or not (data.startswith("menu:") or (is_admin_callback and self.is_admin(sender["id"], admin_id)))):
                         continue
                     message = {"chat": chat, "from": sender, "text": "/admin" if is_admin_callback else "/menu"}
                 chat = message.get("chat", {})
@@ -324,9 +427,7 @@ class UpdateQueue:
                     else:
                         text = "/ig_add"
                 elif has_instagram_cookie(text) and not first_cmd.startswith("/activate"):
-                    if first_cmd == "/link":
-                        text = "/ig_reject_credentials"
-                    elif first_cmd == "/ig_add":
+                    if first_cmd == "/ig_add":
                         pass
                     elif not text.startswith("/") and ("|" in text or "\n" in text):
                         text = f"/ig_add {text}"
@@ -341,7 +442,7 @@ class UpdateQueue:
                 if not parts or not parts[0].startswith("/"):
                     continue
                 command = parts[0].split("@", 1)[0].lower()
-                if not self_service and user_id not in users and command != "/id" and user_id != admin_id:
+                if not self_service and user_id not in users and command != "/id" and not self.is_admin(user_id, admin_id):
                     continue
                 activation = command == "/activate"
                 if activation and not self_service:
@@ -391,7 +492,7 @@ class UpdateQueue:
                             (max(item["update_id"] for item in updates) + 1, int(time.time())))
             self.condition.notify_all()
 
-    def take(self):
+    def take(self, users=None):
         with self.condition:
             while not self.stopping:
                 rows = self.db.execute("SELECT update_id, user_id, message FROM pending ORDER BY update_id")
@@ -404,12 +505,24 @@ class UpdateQueue:
                         if update_id in self.ig_payloads:
                             message["ig_payload"] = self.ig_payloads.pop(update_id)
                         return update_id, user_id, message
-                self.condition.wait()
+                if users is not None:
+                    due = self.db.execute(
+                        """SELECT user_id, username FROM instagram_onboarding
+                           WHERE next_check <= ? AND user_id NOT IN (SELECT user_id FROM blocked_users)
+                           ORDER BY next_check, user_id, username""",
+                        (int(time.time()),),
+                    )
+                    for user_id, username in due:
+                        if user_id in users and user_id not in self.running_users:
+                            self.running_users.add(user_id)
+                            return None, user_id, {"ig_onboarding": username}
+                self.condition.wait(timeout=5 if users is not None else None)
         return None
 
     def finish(self, update_id, user_id):
         with self.condition, self.db:
-            self.db.execute("DELETE FROM pending WHERE update_id = ?", (update_id,))
+            if update_id is not None:
+                self.db.execute("DELETE FROM pending WHERE update_id = ?", (update_id,))
             self.running_users.remove(user_id)
             self.condition.notify_all()
 

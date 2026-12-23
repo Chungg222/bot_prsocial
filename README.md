@@ -83,6 +83,9 @@ Dùng `/id` để lấy Telegram ID của bạn, đặt `TELEGRAM_ADMIN_ID` tron
 
 Bot lưu trạng thái khóa trong SQLite và kiểm tra trước khi chạy lệnh PR.SOCIAL hoặc lưu một lần kích hoạt mới. Lệnh PR.SOCIAL đã gửi đi có thể hoàn tất trước khi khóa có hiệu lực. Sau khi mở khóa, người dùng có thể dùng lại hồ sơ đã lưu nếu key vẫn hợp lệ.
 
+- **Gửi thông báo**: dùng `/broadcast nội dung` trong chat riêng, xem trước rồi xác nhận. Bot gửi đến các hồ sơ đang dùng bot và không bị khóa, sau đó báo số gửi thành công.
+- **Phó quản trị viên**: quản trị viên chính chỉ định hoặc thay thế bằng `/admin_deputy <Telegram ID>`; thu hồi bằng `/admin_deputy off`. Phó có thể quản lý người dùng và gửi thông báo, nhưng không thể đổi quyền hoặc khóa quản trị viên. Quyền phó được lưu trong SQLite.
+
 ## Chạy nhiều người bằng hồ sơ do quản trị viên nhập
 
 Mỗi người gửi `/id` trong chat riêng. Quản trị viên tạo hồ sơ theo Telegram ID và nhập key WebKey cùng token PR.SOCIAL của người đó trực tiếp trên VPS. Bot từ chối cấu hình dùng chung token PR.SOCIAL giữa hai ID. Mỗi lần xác nhận, PR.SOCIAL đối chiếu mã đơn, tài khoản đã nhận đơn và token của người gửi lệnh.
@@ -140,7 +143,7 @@ WebKey có giới hạn mặc định 300 lượt gọi API trong 15 phút trên
 
 Mở `/start` hoặc `/menu` để điều khiển trực tiếp qua nút bấm (**Bật Auto IG**, **Chạy 1 đơn**, **Đội hình IG**, **Cookie & Proxy**, **Cấu hình Auto**, **Dịch vụ & Acc PR**).
 
-1. **Nạp tài khoản & Cookie**: Dán trực tiếp hoặc gửi file `.txt` UTF-8 (tối đa 64 KB) theo dạng `username|cookie|proxy` (mỗi dòng 1 acc, proxy không bắt buộc). Bot tự xóa tin nhắn chứa cookie trong chat và tự liên kết tài khoản Instagram lên PR.SOCIAL.
+1. **Nạp tài khoản & Cookie**: Dán trực tiếp hoặc gửi file `.txt` UTF-8 (tối đa 64 KB) theo dạng `username|cookie|proxy` (mỗi dòng một tài khoản, proxy không bắt buộc). Bot tự xóa tin nhắn chứa cookie, kiểm tra tài khoản dưới API key, tự liên kết nếu cần và thực hiện Like xác minh. Bot kiểm tra lại trong nền, kể cả sau khi khởi động lại; chỉ tài khoản đã xác minh mới được nhận đơn. Xem trạng thái trong **Đội hình IG**. Nếu PR.SOCIAL báo tài khoản còn gắn trên website (`on_site`), gỡ tài khoản khỏi hồ sơ website rồi bấm **Xác minh tất cả** để kiểm tra lại ngay.
 2. **Gắn Proxy**: Dán hoặc gửi file `.txt` dạng `username|proxy`, mỗi dòng 1 proxy (`ip:port`, `ip:port:user:pass`, `socks5://...`), hoặc `username|clear` để gỡ proxy.
 3. **Chạy tự động**: Bấm **Bật Auto IG** (hoặc gửi `/ig_run [số_đơn]`) để worker chạy nền nhận đơn Instagram Follow/Like từ PR.SOCIAL, tự thực thi qua `ig_engine.py` (`curl_cffi` trong Docker hoặc fallback `requests`), tự xử lý xác minh `account_not_confirmed`, tự báo `/check` · `/cancel` · `/ignore`, và hiển thị đếm ngược cooldown + lỗi gần nhất trong tiến độ.
 4. **Lệnh nhanh**: `/ig_run [số_đơn]`, `/ig_stop`, `/ig_auto_status`, `/ig_next`, `/ig_check [user]`, `/ig_verify [user|all]`, `/ig_accounts`, `/ig_set <follow|like|mixed> <đơn/lượt> [nghỉ_giây]`.

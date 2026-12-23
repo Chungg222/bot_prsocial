@@ -5,13 +5,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from ig_engine import InstagramWebClient, normalize_proxy_url
-from ig_worker import InstagramWorkerManager
+from ig_worker import InstagramWorkerManager, onboard_instagram_account, ready_instagram_accounts
 from multiuser import UpdateQueue, load_users
 from prsocial import PRSocialAPIError, PRSocialClient
-from telegram_bot import activate_user, main, poll, process_users, reply_to, user_menu
+from telegram_bot import activate_user, handle_admin, main, poll, process_users, reply_to, user_menu
 from webkey import WebKeyGate
 
 
@@ -159,7 +159,9 @@ class MultiUserTest(unittest.TestCase):
                 self.assertIn("2026-12-22T09:00:00Z", reply)
                 client.confirm_instagram_accounts.assert_called_once_with(usernames=["sample"], post=True)
                 message["text"] = "/ig_verify other"
-                self.assertIn("/link instagram other", reply_to(message, 42, client, inbox=inbox))
+                self.assertIn("chưa liên kết", reply_to(message, 42, client, inbox=inbox))
+                self.assertIn("Lệnh không hợp lệ", reply_to(dict(message, text="/link instagram other"), 42, client, inbox=inbox))
+                client.add_accounts.assert_not_called()
             finally:
                 inbox.close()
 
@@ -235,8 +237,11 @@ class MultiUserTest(unittest.TestCase):
             inbox = UpdateQueue(path)
             inbox.add([private_update(1, 42, "@First\nsecond\nfirst")], {42})
             job = inbox.take()
-            self.assertIn("Đã thêm 2", reply_to(job[2], 42, worker, inbox=inbox))
+            self.assertIn("Đã nhận 2 tên Instagram", reply_to(job[2], 42, worker, inbox=inbox))
             inbox.finish(*job[:2])
+            worker.confirm_instagram_accounts.return_value = {"required": False, "accounts": []}
+            for account in ("first", "second"):
+                onboard_instagram_account(worker, inbox, 42, account)
 
             def reply(text):
                 return reply_to(private_update(1, 42, text)["message"], 42, worker, inbox=inbox)
@@ -281,7 +286,6 @@ class MultiUserTest(unittest.TestCase):
 
     def test_instagram_file_and_cookie_ingestion_do_not_persist_cookies_in_pending(self):
         worker = Mock(spec=PRSocialClient)
-        worker.add_accounts_chunked.return_value = [{"added": 1, "reactivated": 0, "already_yours": 0}]
         with TemporaryDirectory() as directory:
             path = Path(directory) / "queue.sqlite3"
             inbox = UpdateQueue(path)
@@ -299,10 +303,113 @@ class MultiUserTest(unittest.TestCase):
             self.assertNotIn("sessionid=abc", reply)
             self.assertNotIn("pxp", reply)
             get_file.assert_called_once_with("txt-file")
-            worker.add_accounts_chunked.assert_called_once_with("instagram", ["user"])
+            self.assertEqual(inbox.instagram_onboarding(42)["user"][0], "pending")
             saved = inbox.get_instagram_account(42, "user")
             self.assertEqual(saved["proxy"], "http://pxu:pxp@1.2.3.4:8080")
             inbox.close()
+
+    @patch("telegram_bot.send_reply")
+    @patch("telegram_bot.telegram", return_value=True)
+    @patch("ig_worker.InstagramWebClient")
+    def test_uploaded_instagram_is_linked_liked_and_promoted_after_restart(self, ig_factory, telegram, send):
+        client = Mock(spec=PRSocialClient)
+        client.confirm_instagram_accounts.side_effect = [
+            {"accounts": [], "not_linked": ["new_ig"]},
+            {"accounts": [{"username": "new_ig", "state": "waiting", "post_url": "https://www.instagram.com/p/VERIFY/"}]},
+            {"accounts": [{"username": "new_ig", "state": "confirmed"}]},
+        ]
+        client.add_accounts.return_value = {"added": 1}
+        ig = ig_factory.return_value
+        ig.cookie = "sessionid=fixture"
+        ig.like_post.return_value = {"ok": True}
+        users = {42: (client, None)}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            doc = private_update(1, 42, "")
+            doc["message"].update(message_id=11, document={"file_name": "ig.txt", "file_id": "file-1"})
+            inbox.add([doc], users)
+            send.side_effect = lambda *a, **k: inbox.stop() if "Chờ PR.SOCIAL kiểm tra" in a[3] else None
+            try:
+                with patch("telegram_bot.read_instagram_file", return_value="new_ig|sessionid=fixture"):
+                    with ThreadPoolExecutor(1) as workers:
+                        future = workers.submit(process_users, inbox, "123:test", users)
+                        try:
+                            future.result(timeout=3)
+                        finally:
+                            inbox.stop()
+                telegram.assert_called_once_with(ANY, "123:test", "deleteMessage", chat_id=42, message_id=11)
+                client.add_accounts.assert_called_once_with("instagram", ["new_ig"])
+                ig.like_post.assert_called_once_with("https://www.instagram.com/p/VERIFY/")
+                self.assertEqual(inbox.instagram_onboarding(42)["new_ig"][0], "checking")
+                self.assertEqual(ready_instagram_accounts(inbox, 42, ["new_ig"]), [])
+            finally:
+                inbox.close()
+
+            inbox = UpdateQueue(path)
+            try:
+                self.assertEqual(inbox.instagram_onboarding(42)["new_ig"][0], "checking")
+                inbox.set_instagram_onboarding(42, "new_ig", "checking", "", 0)
+                send.side_effect = lambda *a, **k: inbox.stop()
+                with ThreadPoolExecutor(1) as workers:
+                    future = workers.submit(process_users, inbox, "123:test", users)
+                    try:
+                        future.result(timeout=3)
+                    finally:
+                        inbox.stop()
+                self.assertEqual(ready_instagram_accounts(inbox, 42, ["new_ig"]), ["new_ig"])
+                client.add_accounts.assert_called_once()
+                ig.like_post.assert_called_once()
+            finally:
+                inbox.close()
+
+    def test_account_on_site_stays_pending_and_does_not_block_ready_account(self):
+        client = Mock(spec=PRSocialClient)
+        client.confirm_instagram_accounts.side_effect = [
+            {"not_linked": ["new_ig"], "accounts": []},
+            {"accounts": [{"username": "ready", "state": "confirmed"}]},
+        ]
+        client.add_accounts.return_value = {"on_site": ["new_ig"]}
+        client.get_services.return_value = {"services": [
+            {"platform": "instagram", "action": "like", "service_id": 2, "available": 1},
+        ]}
+        client.get_order.return_value = {"response": {"id": 21, "url": "https://www.instagram.com/p/TEST/"}}
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [], enroll=["new_ig", "ready"])
+                result = onboard_instagram_account(client, inbox, 42, "new_ig")
+                self.assertEqual(result["state"], "on_site")
+                self.assertIn("website", result["message"])
+                self.assertIn("gỡ", result["message"])
+                onboard_instagram_account(client, inbox, 42, "ready")
+                msg = private_update(1, 42, "/ig_next")["message"]
+                self.assertIn("#21", reply_to(msg, 42, client, inbox=inbox))
+                client.get_order.assert_called_once_with(2, "ready")
+                client.add_accounts.assert_called_once_with("instagram", ["new_ig"])
+                client.unlink_accounts.assert_not_called()
+            finally:
+                inbox.close()
+
+    def test_existing_instagram_accounts_are_reconciled_once_on_database_upgrade(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            inbox.save_instagram_accounts(42, [{"username": "old", "cookie": "sessionid=fixture"}])
+            inbox.save_instagram_queue(42, dict(inbox.instagram_queue(42), accounts=["old", "name_only"]))
+            inbox.close()
+            inbox = UpdateQueue(path)
+            try:
+                self.assertEqual(set(inbox.instagram_onboarding(42)), {"old", "name_only"})
+                self.assertEqual(ready_instagram_accounts(inbox, 42, ["old", "name_only"]), [])
+                inbox.set_instagram_onboarding(42, "old", "confirmed", "", None)
+            finally:
+                inbox.close()
+            inbox = UpdateQueue(path)
+            try:
+                self.assertEqual(ready_instagram_accounts(inbox, 42, ["old", "name_only"]), ["old"])
+            finally:
+                inbox.close()
 
     @patch("telegram_bot.poll_multiuser")
     def test_single_owner_uses_instagram_queue(self, poll_multiuser):
@@ -376,6 +483,65 @@ class MultiUserTest(unittest.TestCase):
             self.assertEqual([call.kwargs["callback_query_id"] for call in telegram.call_args_list], ["cb4", "cb6"])
             self.assertEqual(inbox.blocked_users(), set())
             inbox.close()
+
+    @patch("telegram_bot.time.sleep")
+    @patch("telegram_bot.send_reply")
+    @patch("telegram_bot.telegram", return_value=True)
+    def test_deputy_can_broadcast_and_lock_users_but_cannot_change_admin_roles(self, telegram, send, _sleep):
+        owner, deputy = 99, 77
+        users = {user_id: (Mock(spec=PRSocialClient), None) for user_id in (42, 44, owner)}
+
+        def callback(update_id, sender, data):
+            return {"update_id": update_id, "callback_query": {
+                "id": f"cb{update_id}", "from": {"id": sender}, "data": data,
+                "message": {"message_id": 11, "chat": {"id": sender, "type": "private"}},
+            }}
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            try:
+                message = private_update(1, owner, f"/admin_deputy {deputy}")["message"]
+                result, _ = handle_admin(inbox, users, None, "123:test", owner, owner, 1, message, "admin:home")
+                self.assertIn("Đã chỉ định", result)
+            finally:
+                inbox.close()
+
+            inbox = UpdateQueue(path)
+            try:
+                self.assertEqual(inbox.deputy_admin_id(owner), deputy)
+                self.assertFalse(inbox.is_admin(deputy, 100))
+                inbox.add([
+                    private_update(2, deputy, "/admin_deputy 42"),
+                    callback(3, deputy, f"admin:lock:{owner}:1"),
+                    callback(4, deputy, "admin:lock:44:1"),
+                    private_update(5, deputy, "/broadcast Nội dung\nDòng thứ hai"),
+                    callback(6, deputy, "admin:broadcast:send:5"),
+                    callback(7, deputy, "admin:broadcast:send:5"),
+                    private_update(8, owner, "/admin_deputy off"),
+                    callback(9, deputy, "admin:unlock:44:1"),
+                ], users, admin_id=owner)
+                send.side_effect = lambda *a, **k: inbox.stop() if send.call_count == 8 else None
+                with ThreadPoolExecutor(1) as workers:
+                    future = workers.submit(process_users, inbox, "123:test", users, admin_id=owner)
+                    try:
+                        future.result(timeout=3)
+                    finally:
+                        inbox.stop()
+                replies = [call.args[3] for call in send.call_args_list]
+                self.assertIn("Chỉ quản trị viên", replies[0])
+                self.assertIn("Không thể khóa", replies[1])
+                self.assertIn("Xem trước", replies[3])
+                self.assertIn("Đã gửi: 2/2", replies[4])
+                self.assertIn("hết hiệu lực", replies[5])
+                self.assertIn("dành cho quản trị viên", replies[7])
+                delivered = [c.kwargs for c in telegram.call_args_list if c.args[2] == "sendMessage"]
+                self.assertEqual([msg["chat_id"] for msg in delivered], [42, owner])
+                self.assertTrue(all("Nội dung\nDòng thứ hai" in msg["text"] for msg in delivered))
+                self.assertEqual(inbox.blocked_users(), {44})
+                self.assertIsNone(inbox.deputy_admin_id(owner))
+            finally:
+                inbox.close()
 
     @patch("telegram_bot.PRSocialClient")
     def test_block_persists_and_prevents_activation_after_restart(self, pr):
