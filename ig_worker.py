@@ -261,7 +261,12 @@ def auto_confirm_instagram_account(
             if like_res.get("rate_limited"):
                 inbox.set_instagram_account_status(user_id, account, "rate_limited", like_res.get("error", ""))
                 return {"ok": False, "state": "rate_limited", "retry_after": 300, "message": like_res.get("error", "Giới hạn tốc độ.")}
-            return {"ok": False, "state": "error", "message": like_res.get("error", "Like bài xác minh thất bại.")}
+            return {
+                "ok": False,
+                "state": "error",
+                "post_url": post_url,
+                "message": like_res.get("error", "Like bài xác minh thất bại."),
+            }
 
         return {
             "ok": False,
@@ -456,6 +461,7 @@ class InstagramWorkerManager:
         action_cooldowns: Dict[Tuple[str, str], float] = {}
         service_empty_until: Dict[str, float] = {}
         consec_fails: Dict[str, int] = {}
+        verify_fails: Dict[str, int] = {}
         paused_accounts: Dict[str, str] = {}
         services_cache: Dict[str, int] = {}
         services_delay: Dict[str, int] = {}
@@ -593,18 +599,52 @@ class InstagramWorkerManager:
                         c_res = auto_confirm_instagram_account(
                             worker_client, inbox, worker.user_id, account, ig_client=ig_cli
                         )
+                        c_state = c_res.get("state") or "checking"
+                        c_msg = str(c_res.get("message") or "").strip()
+                        c_url = str(c_res.get("post_url") or "").strip()
                         if c_res.get("ok"):
-                            notify(f"🛡 {c_res['message']}")
-                        if c_res.get("state") == "auth_expired":
-                            paused_accounts[account] = "Cookie hết hạn khi xác minh"
-                        elif c_res.get("state") == "rate_limited":
-                            account_cooldowns[account] = time.time() + 900
-                        else:
+                            verify_fails[account] = 0
+                            notify(f"🛡 {c_msg}")
                             account_cooldowns[account] = time.time() + max(30, int(c_res.get("retry_after") or 60))
-                        with worker.lock:
-                            c_state = c_res.get("state") or "checking"
-                            worker.stats["cooldown_reason"] = f"Chờ xác minh @{account} ({c_state})"
-                            worker.stats["last_event"] = worker.stats["cooldown_reason"]
+                            with worker.lock:
+                                worker.stats["last_error"] = ""
+                                worker.stats["cooldown_reason"] = f"Chờ PR.SOCIAL kiểm tra xác minh @{account}"
+                                worker.stats["last_event"] = worker.stats["cooldown_reason"]
+                        elif c_state == "checking":
+                            verify_fails[account] = 0
+                            account_cooldowns[account] = time.time() + max(30, int(c_res.get("retry_after") or 60))
+                            with worker.lock:
+                                worker.stats["cooldown_reason"] = f"Chờ PR.SOCIAL kiểm tra xác minh @{account}"
+                                worker.stats["last_event"] = worker.stats["cooldown_reason"]
+                        elif c_state in {"auth_expired", "not_linked"}:
+                            paused_accounts[account] = c_msg[:80] or c_state
+                            notify(f"⚠️ @{account}: {c_msg} -> Đã tạm dừng tài khoản này.")
+                            with worker.lock:
+                                worker.stats["last_error"] = f"@{account}: {c_msg[:110]}"
+                                worker.stats["last_event"] = f"Tạm dừng @{account} ({c_state})"
+                        elif c_state == "rate_limited":
+                            account_cooldowns[account] = time.time() + 900
+                            notify(f"⚠️ @{account}: {c_msg} -> Nghỉ 15 phút.")
+                            with worker.lock:
+                                worker.stats["last_error"] = f"@{account}: {c_msg[:110]}"
+                                worker.stats["cooldown_reason"] = f"@{account} bị IG giới hạn tốc độ"
+                                worker.stats["last_event"] = worker.stats["cooldown_reason"]
+                        else:
+                            vf = verify_fails.get(account, 0) + 1
+                            verify_fails[account] = vf
+                            if vf == 1:
+                                extra_url = f"\n🔗 Bài xác minh: {c_url}" if c_url else ""
+                                notify(f"⚠️ Lỗi xác minh @{account}: {c_msg}{extra_url}")
+                            if vf >= 2:
+                                paused_accounts[account] = f"Lỗi xác minh: {c_msg[:60]}"
+                                notify(f"⚠️ @{account} xác minh lỗi {vf} lần liên tiếp -> Tạm dừng tài khoản này.")
+                            else:
+                                account_cooldowns[account] = time.time() + max(30, int(c_res.get("retry_after") or 60))
+                            with worker.lock:
+                                short = c_msg[:90] if c_msg else c_state
+                                worker.stats["last_error"] = f"Xác minh @{account}: {c_msg[:110]}"
+                                worker.stats["cooldown_reason"] = f"Lỗi xác minh @{account}: {short}"
+                                worker.stats["last_event"] = worker.stats["cooldown_reason"]
                         continue
                     if err.code in {"account_limit", "account_paused"}:
                         action_cooldowns[(account, action)] = time.time() + max(15, retry)
@@ -685,6 +725,12 @@ class InstagramWorkerManager:
                             notify(f"⚠️ @{account}: {res.get('error')} -> Đã tạm dừng tài khoản này.")
                         elif res["outcome"] == "rate_limited":
                             account_cooldowns[account] = time.time() + 900
+                        elif "404 cho mọi endpoint" in str(res.get("error") or ""):
+                            paused_accounts[account] = "Instagram Like API đổi endpoint (cần Like thủ công)"
+                            notify(
+                                f"⚠️ @{account}: Instagram đã đổi endpoint Like web nên bot chưa Like tự động được. "
+                                f"Hãy Like thủ công bài cần xác minh rồi bấm /ig_verify, hoặc chuyển chế độ Follow."
+                            )
                         elif consec_fails[account] >= max_consec_fail:
                             paused_accounts[account] = f"Lỗi liên tiếp {max_consec_fail} lần"
                             notify(f"⚠️ @{account} lỗi {max_consec_fail} lần liên tiếp -> Tạm dừng tài khoản này.")

@@ -110,7 +110,8 @@ def _format_paged_list(client, kind, platform=None, page=1):
         page = min(page, pages)
         start = (page - 1) * PAGE_SIZE
         rows = [
-            f"• `{s['service_id']}` · {s['platform']} · {s['name'][:60]} · {s['available']} đơn · ${s['reward']}"
+            f"• `{s.get('service_id', '?')}` · {s.get('platform', '?')} · {str(s.get('name') or s.get('action') or '')[:60]}"
+            f" · {s.get('available', '?')} đơn · ${s.get('reward', '?')}"
             for s in services[start:start + PAGE_SIZE]
         ]
         title = "📋 Dịch vụ PR.SOCIAL"
@@ -120,7 +121,8 @@ def _format_paged_list(client, kind, platform=None, page=1):
         pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
         status_icons = {"passed": "🟢", "skipped": "⚪️", "pending": "🟡", "failed": "🔴"}
         rows = [
-            f"• {status_icons.get(a.get('check_status'), '▫️')} {a['platform']} · @{a['username'][:60]} ({a.get('check_status') or '—'})"
+            f"• {status_icons.get(a.get('check_status'), '▫️')} {a.get('platform', '?')}"
+            f" · @{str(a.get('username') or '')[:60]} ({a.get('check_status') or '—'})"
             for a in result["accounts"]
         ]
         title = "👤 Tài khoản liên kết PR.SOCIAL"

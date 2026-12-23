@@ -145,6 +145,10 @@ Mở `/start` hoặc `/menu` để điều khiển trực tiếp qua nút bấm 
 3. **Chạy tự động**: Bấm **Bật Auto IG** (hoặc gửi `/ig_run [số_đơn]`) để worker chạy nền nhận đơn Instagram Follow/Like từ PR.SOCIAL, tự thực thi qua `ig_engine.py` (`curl_cffi` trong Docker hoặc fallback `requests`), tự xử lý xác minh `account_not_confirmed`, tự báo `/check` · `/cancel` · `/ignore`, và hiển thị đếm ngược cooldown + lỗi gần nhất trong tiến độ.
 4. **Lệnh nhanh**: `/ig_run [số_đơn]`, `/ig_stop`, `/ig_auto_status`, `/ig_next`, `/ig_check [user]`, `/ig_verify [user|all]`, `/ig_accounts`, `/ig_set <follow|like|mixed> <đơn/lượt> [nghỉ_giây]`.
 
+Nhận đơn và báo kết quả luôn dùng **PR.SOCIAL Public API v1 chính thức** (`https://api.pr.social/api/v1`: `/getOrder`, `/getOrders`, `/check`, `/report`, `/accounts/confirm`, `/ignore`, `/cancel`), không dùng API web nội bộ `https://pr.social/api/tasks/*` của `backup_v16.py`. File `backup_v16.py` chỉ là tài liệu tham khảo cho phần tự động thao tác trên Instagram.
+
+Nếu Instagram ngưng REST Like endpoint, `ig_engine.py` tự dự phòng bằng cách bấm Like trên DOM qua Camoufox (tương tự cách `backup_v16.py` điều khiển trình duyệt). Tính năng này là tùy chọn: cài thêm `pip install -U camoufox[geoip] && camoufox fetch` trên máy chạy bot; khi chưa cài, bot báo rõ lỗi thay vì im lặng bỏ qua.
+
 Bot lưu hàng chờ, cookie/proxy Instagram và hồ sơ từng người trong SQLite (`bot-data/telegram_queue.sqlite3`). Giữ thư mục `bot-data` trên ổ lưu bền khi cập nhật container.
 
 ## Kiểm thử cục bộ

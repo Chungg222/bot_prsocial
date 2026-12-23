@@ -356,6 +356,7 @@ class UpdateQueue:
                     command_message["text"] = "/ig_add"
                     if file_id:
                         command_message["ig_file"] = file_id
+                        command_message["delete_message_id"] = message.get("message_id")
                     else:
                         raw_body = parts[1] if len(parts) > 1 else ""
                         if has_instagram_cookie(raw_body) or "|" in raw_body:
@@ -370,6 +371,7 @@ class UpdateQueue:
                     command_message["text"] = "/ig_proxy"
                     if file_id:
                         command_message["ig_proxy_file"] = file_id
+                        command_message["delete_message_id"] = message.get("message_id")
                     else:
                         raw_body = parts[1] if len(parts) > 1 else ""
                         if raw_body:

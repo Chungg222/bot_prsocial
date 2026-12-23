@@ -141,7 +141,7 @@ def ig_status_keyboard(ig_running):
 def ig_list_keyboard(page, total_pages, has_accounts):
     rows = [
         [button("🔍 Check Cookie", "menu:ig_check"), button("🛡 Xác minh tất cả", "menu:ig_verify_all")],
-        [button("📥 Nhập Cookie/Proxy", "menu:import"), button("⚙️ Cấu hình Auto", "menu:settings")],
+        [button("📥 Nạp Cookie/Proxy", "menu:import"), button("⚙️ Cấu hình Auto", "menu:settings")],
     ]
     nav = []
     if page > 1:

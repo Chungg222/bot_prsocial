@@ -3,6 +3,7 @@
 """Engine Instagram (Follow + Like/Tym) & chuẩn hóa Proxy đa định dạng (nâng cấp từ backup_v16.py)."""
 
 import json
+import random
 import re
 import time
 import urllib.parse
@@ -14,6 +15,13 @@ try:
 except ImportError:
     import requests as http_lib
     USING_CURL_CFFI = False
+
+try:
+    from camoufox.sync_api import Camoufox
+    USING_CAMOUFOX = True
+except ImportError:
+    Camoufox = None
+    USING_CAMOUFOX = False
 
 IG_BASE = "https://www.instagram.com"
 IG_APP_ID = "936619743392459"
@@ -45,6 +53,26 @@ def merge_cookie_headers(base_cookie: str, new_pairs: Dict[str, str]) -> str:
         if k and v is not None and str(v).strip() and str(v).strip().lower() != "deleted":
             merged[k.strip()] = str(v).strip()
     return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+
+def parse_proxy_for_playwright(proxy_url: str) -> Optional[Dict[str, str]]:
+    """Chuyển proxy đã chuẩn hóa sang dạng server/username/password của Playwright (tham khảo backup_v16.py)."""
+    p = (proxy_url or "").strip()
+    if not p:
+        return None
+    if "://" not in p:
+        p = "http://" + p
+    parsed = urllib.parse.urlparse(p)
+    if not parsed.hostname:
+        return None
+    scheme = parsed.scheme or "http"
+    port = f":{parsed.port}" if parsed.port else ""
+    out: Dict[str, str] = {"server": f"{scheme}://{parsed.hostname}{port}"}
+    if parsed.username:
+        out["username"] = urllib.parse.unquote(parsed.username)
+    if parsed.password:
+        out["password"] = urllib.parse.unquote(parsed.password)
+    return out
 
 
 def mask_secret(val: str) -> str:
@@ -317,6 +345,11 @@ class InstagramWebClient:
         self._session_tokens_ts: float = 0.0
         self._uid_cache: Dict[str, str] = {}
         self._ig_www_claim: str = "0"
+        self._cm: Any = None
+        self._browser: Any = None
+        self._context: Any = None
+        self._page: Any = None
+        self._cookies_loaded: bool = False
         self.session = self._create_session()
 
     def _create_session(self) -> Any:
@@ -341,12 +374,25 @@ class InstagramWebClient:
             self.close()
             self.session = self._create_session()
 
+    def _close_camoufox_browser(self) -> None:
+        if self._cm is not None:
+            try:
+                self._cm.__exit__(None, None, None)
+            except Exception:
+                pass
+        self._cm = None
+        self._browser = None
+        self._context = None
+        self._page = None
+        self._cookies_loaded = False
+
     def close(self) -> None:
         if self.session is not None and hasattr(self.session, "close"):
             try:
                 self.session.close()
             except Exception:
                 pass
+        self._close_camoufox_browser()
 
     @property
     def is_configured(self) -> bool:
@@ -407,9 +453,6 @@ class InstagramWebClient:
             "User-Agent": DEFAULT_UA,
             "Accept-Language": "vi,en-US;q=0.9,en;q=0.8",
             "Referer": referer,
-            "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
-            "Sec-Ch-Ua-Mobile": "?0",
-            "Sec-Ch-Ua-Platform": '"Windows"',
             "Sec-Fetch-Site": "same-origin",
         }
         if not USING_CURL_CFFI:
@@ -756,21 +799,66 @@ class InstagramWebClient:
             if resolved_id:
                 page_exists_200 = True
 
-        resp = None
-        for attempt in range(2):
-            headers = self._base_headers(referer=url, mode="web_api")
+        def _parse_like_response(resp: Any) -> Optional[Dict[str, Any]]:
+            final_resp_url = str(getattr(resp, "url", "") or "")
+            if "/accounts/login" in final_resp_url or "/challenge" in final_resp_url:
+                return {"ok": False, "auth_expired": True, "error": "Cookie Instagram hết hạn hoặc bị checkpoint."}
+            if resp.status_code == 429:
+                return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ Like (429)."}
+            if resp.status_code in (401, 403):
+                return {"ok": False, "auth_expired": True, "error": f"Cookie IG hết hạn/từ chối (HTTP {resp.status_code})."}
+            if resp.status_code == 404:
+                return None
+            if resp.status_code != 200:
+                return {"ok": False, "error": f"Instagram Like trả HTTP {resp.status_code}: {(resp.text or '')[:160]}"}
             try:
-                resp = self.session.post(
-                    f"{IG_BASE}/api/v1/web/likes/{media_id}/like/",
-                    headers=headers,
-                    data="",
-                    timeout=self.timeout,
-                )
-                self._absorb_response_cookies(resp)
-            except Exception as exc:
-                return {"ok": False, "error": f"Lỗi gửi Like IG: {exc}"}
+                j = resp.json()
+            except Exception:
+                snippet = re.sub(r"\s+", " ", (resp.text or ""))[:100].strip()
+                low_sn = snippet.lower()
+                if "login" in low_sn or "challenge" in low_sn:
+                    return {"ok": False, "auth_expired": True, "error": "Instagram yêu cầu đăng nhập/checkpoint khi Like."}
+                if resp.status_code == 200 and not snippet:
+                    return {"ok": True, "action": "like", "target": shortcode or media_id, "media_id": media_id}
+                return {"ok": False, "error": f"Like IG trả dữ liệu không phải JSON: {snippet or 'rỗng'}"}
+            if j.get("status") == "ok":
+                return {"ok": True, "action": "like", "target": shortcode or media_id, "media_id": media_id}
+            msg = str(j.get("message") or j.get("feedback_message") or "Like thất bại")
+            low = msg.lower()
+            return {
+                "ok": False,
+                "auth_expired": any(k in low for k in ("login_required", "checkpoint", "not logged in")),
+                "rate_limited": any(k in low for k in ("feedback_required", "rate", "try again later", "wait")),
+                "error": f"Instagram từ chối Like: {msg}",
+            }
 
-            if attempt == 0 and (resp.status_code in (400, 403) or (resp.status_code == 404 and not resolved_from_page)):
+        resp = None
+        last_404_url = ""
+        last_net_err = ""
+        for attempt in range(2):
+            endpoints = [
+                (f"{IG_BASE}/api/v1/web/likes/{media_id}/like/", "web_api"),
+                (f"{IG_BASE}/web/likes/{media_id}/like/", "web_api"),
+                (f"https://i.instagram.com/api/v1/web/likes/{media_id}/like/", "web_api"),
+            ]
+            for endpoint, mode in endpoints:
+                headers = self._base_headers(referer=url, mode=mode)
+                if "i.instagram.com" in endpoint:
+                    headers["Origin"] = "https://www.instagram.com"
+                    headers["Referer"] = f"{IG_BASE}/"
+                try:
+                    resp = self.session.post(endpoint, headers=headers, data="", timeout=self.timeout)
+                    self._absorb_response_cookies(resp)
+                except Exception as exc:
+                    # Lỗi mạng/DNS tạm thời ở 1 endpoint thì thử endpoint kế tiếp và fallback Camoufox.
+                    last_net_err = f"Lỗi gửi Like IG: {exc}"
+                    continue
+                parsed = _parse_like_response(resp)
+                if parsed is not None:
+                    return parsed
+                last_404_url = endpoint
+
+            if attempt == 0 and not resolved_from_page:
                 resolved_id, err = self._resolve_media_id_from_page(url)
                 resolved_from_page = True
                 if err == "NOT_FOUND":
@@ -780,36 +868,274 @@ class InstagramWebClient:
                 if resolved_id:
                     page_exists_200 = True
                     media_id = resolved_id
-                continue
+                    continue
             break
 
-        if resp.status_code == 404:
-            if not page_exists_200:
-                return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
-            return {"ok": False, "error": f"Instagram Like API trả 404 dù trang bài viết tồn tại (media_id={media_id})."}
-        if resp.status_code == 429:
-            return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ Like (429)."}
-        if resp.status_code in (401, 403):
-            return {"ok": False, "auth_expired": True, "error": f"Cookie IG hết hạn/từ chối (HTTP {resp.status_code})."}
-        if resp.status_code != 200:
-            return {"ok": False, "error": f"Instagram Like trả HTTP {resp.status_code}: {(resp.text or '')[:160]}"}
+        # Fallback: thao tác Like trực tiếp trên DOM bằng Camoufox (tham khảo backup_v16.py),
+        # miễn nhiễm khi Instagram đổi/ngưng REST Like endpoint.
+        cam_res = self._camoufox_like_post(url, shortcode or media_id)
+        if cam_res.get("ok") or any(cam_res.get(k) for k in ("not_found", "auth_expired", "captcha")):
+            return cam_res
 
+        if page_exists_200 or last_net_err:
+            hint = cam_res.get("error") or last_net_err
+            return {
+                "ok": False,
+                "auth_expired": cam_res.get("auth_expired", False),
+                "captcha": cam_res.get("captcha", False),
+                "error": (
+                    f"Instagram Like API trả 404 cho mọi endpoint (media_id={media_id}). {hint}"
+                ),
+            }
+        return {"ok": False, "not_found": True, "error": f"Bài viết Instagram không tồn tại hoặc endpoint Like trả 404 ({last_404_url})."}
+
+    def _build_playwright_cookies(self) -> List[Dict[str, Any]]:
+        raw_map = parse_cookie_header(self.cookie)
+        http_only_names = {"sessionid", "ds_user_id", "mid", "ig_did", "ig_nrcb", "shbid", "shbts", "rur"}
+        pw_cookies: List[Dict[str, Any]] = []
+        for k, v in raw_map.items():
+            if not k or not v or str(v).lower() == "deleted":
+                continue
+            pw_cookies.append({
+                "name": k,
+                "value": str(v),
+                "domain": ".instagram.com",
+                "path": "/",
+                "secure": True,
+                "httpOnly": k in http_only_names,
+                "sameSite": "None" if k in http_only_names else "Lax",
+            })
+        return pw_cookies
+
+    def _sync_cookies_from_browser(self) -> None:
+        if self._context is None:
+            return
         try:
-            j = resp.json()
+            current = parse_cookie_header(self.cookie)
+            changed = False
+            for ck in self._context.cookies([IG_BASE]):
+                name, val = ck.get("name"), ck.get("value")
+                if name and val and current.get(name) != val:
+                    current[name] = val
+                    changed = True
+            if changed:
+                self.cookie = "; ".join(f"{k}={v}" for k, v in current.items())
         except Exception:
-            return {"ok": False, "error": "Phản hồi Like IG không phải JSON hợp lệ."}
+            pass
 
-        if j.get("status") == "ok":
-            return {"ok": True, "action": "like", "target": shortcode or media_id, "media_id": media_id}
+    def _ensure_camoufox_browser(self) -> Tuple[bool, str]:
+        if not USING_CAMOUFOX or Camoufox is None:
+            return False, (
+                "Chưa cài Camoufox nên không thể Like dự phòng qua trình duyệt "
+                "(pip install -U camoufox[geoip] && camoufox fetch)."
+            )
+        try:
+            if self._page is not None and not self._page.is_closed():
+                if not self._cookies_loaded:
+                    self._inject_cookies_to_context()
+                return True, ""
+            self._close_camoufox_browser()
+            pw_proxy = parse_proxy_for_playwright(self.proxy)
+            cam_kwargs: Dict[str, Any] = {
+                "headless": True,
+                "humanize": True,
+                # GeoIP gọi dịch vụ ngoài (ipecho.net); với proxy thường bị chặn/CONNECT 501
+                # nên tắt khi có proxy, nếu không trình duyệt dự phòng Like sẽ không khởi động được.
+                "geoip": not bool(pw_proxy),
+                "locale": "vi-VN",
+            }
+            if pw_proxy:
+                cam_kwargs["proxy"] = pw_proxy
+            try:
+                self._cm = Camoufox(**cam_kwargs)
+                self._browser = self._cm.__enter__()
+            except Exception:
+                if not cam_kwargs.get("geoip"):
+                    raise
+                # Fallback nếu tra cứu GeoIP thất bại ngay cả khi không dùng proxy.
+                self._close_camoufox_browser()
+                cam_kwargs["geoip"] = False
+                self._cm = Camoufox(**cam_kwargs)
+                self._browser = self._cm.__enter__()
+            self._context = self._browser.new_context(viewport={"width": 1366, "height": 768}, locale="vi-VN")
+            self._inject_cookies_to_context()
+            self._page = self._context.new_page()
+            self._page.set_default_timeout(self.timeout * 1000)
+            return True, ""
+        except Exception as exc:
+            self._close_camoufox_browser()
+            return False, f"Lỗi khởi động Camoufox khi Like IG: {exc}"
 
-        msg = str(j.get("message") or j.get("feedback_message") or "Like thất bại")
-        low = msg.lower()
-        return {
-            "ok": False,
-            "auth_expired": any(k in low for k in ("login_required", "checkpoint", "not logged in")),
-            "rate_limited": any(k in low for k in ("feedback_required", "rate", "try again later", "wait")),
-            "error": f"Instagram từ chối Like: {msg}",
-        }
+    def _inject_cookies_to_context(self) -> None:
+        if self._context is None:
+            return
+        pw_cookies = self._build_playwright_cookies()
+        if not pw_cookies:
+            return
+        try:
+            self._context.add_cookies(pw_cookies)
+            self._cookies_loaded = True
+            return
+        except Exception:
+            pass
+        loaded_any = False
+        for ck in pw_cookies:
+            try:
+                self._context.add_cookies([ck])
+                loaded_any = True
+            except Exception:
+                continue
+        self._cookies_loaded = loaded_any
+
+    @staticmethod
+    def _wait_for_first_locator(page: Any, selectors: List[str], wait_sec: float = 8.5) -> Any:
+        deadline = time.time() + max(1.0, wait_sec)
+        while time.time() < deadline:
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if loc.count() > 0 and loc.is_visible():
+                        return loc
+                except Exception:
+                    pass
+            page.wait_for_timeout(300)
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0:
+                    return loc
+            except Exception:
+                pass
+        return None
+
+    def _camoufox_like_post(self, post_url: str, target: str) -> Dict[str, Any]:
+        ok_b, err_b = self._ensure_camoufox_browser()
+        if not ok_b:
+            return {"ok": False, "error": err_b}
+
+        page = self._page
+        try:
+            try:
+                page.goto(post_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+            except Exception:
+                page.wait_for_timeout(1000)
+                page.goto(post_url, wait_until="domcontentloaded", timeout=self.timeout * 1000)
+            page.wait_for_timeout(random.randint(2200, 3200))
+
+            cur_url = (page.url or "").lower()
+            if "/accounts/login" in cur_url or "/challenge" in cur_url:
+                return {"ok": False, "auth_expired": True, "error": "Cookie Instagram hết hạn hoặc bị checkpoint (Camoufox chuyển về /login)."}
+
+            body_text = ""
+            try:
+                body_text = (page.inner_text("body", timeout=3500) or "")[:1400].lower()
+            except Exception:
+                pass
+            if any(kw in body_text for kw in (
+                "sorry, this page isn't available",
+                "the link you followed may be broken",
+                "trang này hiện không khả dụng",
+            )):
+                return {"ok": False, "not_found": True, "error": f"Bài viết Instagram ({target}) không tồn tại hoặc đã bị xóa."}
+
+            def _like_state(el: Any) -> Dict[str, str]:
+                try:
+                    return el.evaluate("""(node) => {
+                        const btn = node.closest('[role="button"], button') || node;
+                        const svg = btn.querySelector('svg') || (node.tagName === 'svg' ? node : null);
+                        const path = svg ? svg.querySelector('path') : null;
+                        return {
+                            pressed: btn.getAttribute('aria-pressed') || '',
+                            label: (btn.getAttribute('aria-label') || '') + '|' + (svg ? (svg.getAttribute('aria-label') || '') : ''),
+                            fill: svg ? (svg.getAttribute('fill') || '') : '',
+                            pathFill: path ? (path.getAttribute('fill') || '') : '',
+                        };
+                    }""")
+                except Exception:
+                    return {}
+
+            def _check_is_liked(el: Any, initial: Optional[Dict[str, str]] = None) -> bool:
+                st = _like_state(el)
+                if not st:
+                    return False
+                if st.get("pressed") == "true":
+                    return True
+                low = st.get("label", "").lower()
+                if any(k in low for k in ("unlike", "bỏ thích", "bo thich")):
+                    return True
+                if initial and any(st.get(k) != initial.get(k) for k in ("label", "fill", "pathFill")):
+                    return True
+                return False
+
+            like_loc = self._wait_for_first_locator(page, [
+                # Nút Like chính của bài viết nằm trong thanh hành động có Comment + Share
+                'section:has([aria-label="Bình luận"]):has([aria-label="Chia sẻ"]) [role="button"]:has(svg[aria-label="Bỏ thích"])',
+                'section:has([aria-label="Bình luận"]):has([aria-label="Chia sẻ"]) [role="button"]:has(svg[aria-label="Unlike"])',
+                'section:has([aria-label="Bình luận"]):has([aria-label="Chia sẻ"]) [role="button"]:has(svg[aria-label="Thích"])',
+                'section:has([aria-label="Bình luận"]):has([aria-label="Chia sẻ"]) [role="button"]:has(svg[aria-label="Like"])',
+                'section:has([aria-label="Comment"]):has([aria-label="Share"]) [role="button"]:has(svg[aria-label="Unlike"])',
+                'section:has([aria-label="Comment"]):has([aria-label="Share"]) [role="button"]:has(svg[aria-label="Like"])',
+                'button[aria-label="Unlike"]',
+                'button[aria-label="Bỏ thích"]',
+                'button[aria-pressed="true"]',
+                'button[aria-label="Like"]',
+                'button[aria-label="Thích"]',
+                '[data-testid="like-button"]',
+                '[role="button"]:has(svg[aria-label="Like"])',
+                '[role="button"]:has(svg[aria-label="Thích"])',
+                'svg[aria-label="Like"]',
+                'svg[aria-label="Thích"]',
+            ], wait_sec=9.0)
+            if like_loc is None:
+                if "captcha" in body_text or "challenge" in cur_url:
+                    return {"ok": False, "captcha": True, "error": f"Instagram bật Captcha/Checkpoint khi Like bài {target}."}
+                return {"ok": False, "error": f"Không tìm thấy nút Like trên bài viết Instagram ({target})."}
+
+            # Giữ tham chiếu phần tử thật: sau khi Like, aria-label/aria-pressed đổi nên locator cũ không còn khớp.
+            try:
+                like_el = like_loc.element_handle(timeout=3000)
+            except Exception:
+                like_el = None
+            if like_el is None:
+                return {"ok": False, "error": f"Không lấy được phần tử nút Like trên bài {target}."}
+
+            initial_state = _like_state(like_el)
+            if _check_is_liked(like_el, None):
+                self._sync_cookies_from_browser()
+                return {"ok": True, "action": "like", "target": target, "via": "camoufox (already_liked)"}
+
+            for attempt in range(1, 3):
+                try:
+                    like_el.evaluate("node => node.scrollIntoView({block: 'center'})")
+                    page.wait_for_timeout(random.randint(300, 600))
+                    if attempt == 1:
+                        like_el.click()
+                    else:
+                        like_el.click(force=True)
+                except Exception:
+                    try:
+                        like_el.evaluate("node => (node.closest('button') || node).click()")
+                    except Exception:
+                        pass
+
+                deadline = time.time() + (5.5 if attempt == 1 else 6.5)
+                while time.time() < deadline:
+                    if _check_is_liked(like_el, initial_state):
+                        break
+                    page.wait_for_timeout(300)
+                if _check_is_liked(like_el, initial_state):
+                    break
+
+            self._sync_cookies_from_browser()
+            if _check_is_liked(like_el, initial_state):
+                return {"ok": True, "action": "like", "target": target, "via": "camoufox"}
+            if "captcha" in body_text or "challenge" in (page.url or "").lower():
+                return {"ok": False, "captcha": True, "error": f"Instagram bật Captcha/Checkpoint sau khi bấm Like bài {target}."}
+            return {"ok": False, "error": f"Đã bấm Like bài {target} qua Camoufox nhưng Instagram chưa xác nhận."}
+        except Exception as exc:
+            return {"ok": False, "error": f"Lỗi Camoufox khi Like bài {target}: {exc}"}
+        finally:
+            self._close_camoufox_browser()
 
     def execute_action(self, action: str, target_url: str, fallback_target: str = "") -> Dict[str, Any]:
         act = (action or "").strip().lower()
