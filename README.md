@@ -147,7 +147,7 @@ Mở `/start` hoặc `/menu` để điều khiển trực tiếp qua nút bấm 
 
 Nhận đơn và báo kết quả luôn dùng **PR.SOCIAL Public API v1 chính thức** (`https://api.pr.social/api/v1`: `/getOrder`, `/getOrders`, `/check`, `/report`, `/accounts/confirm`, `/ignore`, `/cancel`), không dùng API web nội bộ `https://pr.social/api/tasks/*` của `backup_v16.py`. File `backup_v16.py` chỉ là tài liệu tham khảo cho phần tự động thao tác trên Instagram.
 
-Nếu Instagram ngưng REST Like endpoint, `ig_engine.py` tự dự phòng bằng cách bấm Like trên DOM qua Camoufox (tương tự cách `backup_v16.py` điều khiển trình duyệt). Tính năng này là tùy chọn: cài thêm `pip install -U camoufox[geoip] && camoufox fetch` trên máy chạy bot; khi chưa cài, bot báo rõ lỗi thay vì im lặng bỏ qua.
+Follow và Like dùng Instagram Web GraphQL qua HTTP, kể cả Like bài xác minh PR.SOCIAL. Bot lấy dữ liệu phiên theo từng bài viết và chỉ ghi nhận Like khi Instagram xác nhận đúng bài. Docker không cần cài Camoufox hay trình duyệt.
 
 Bot lưu hàng chờ, cookie/proxy Instagram và hồ sơ từng người trong SQLite (`bot-data/telegram_queue.sqlite3`). Giữ thư mục `bot-data` trên ổ lưu bền khi cập nhật container.
 

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import Mock, patch
 
-from ig_engine import InstagramWebClient, parse_proxy_for_playwright
+from ig_engine import InstagramWebClient
 from ig_worker import InstagramWorkerManager
 from multiuser import UpdateQueue
 from prsocial import PRSocialClient
@@ -161,30 +161,6 @@ class MixedModeAndProxyTest(unittest.TestCase):
             finally:
                 manager.stop_all()
                 inbox.close()
-
-    def test_camoufox_proxy_disables_geoip_and_uses_proxy(self):
-        captured = []
-
-        class FakeCamoufox:
-            def __init__(self, **kwargs):
-                captured.append(kwargs)
-
-            def __enter__(self):
-                return Mock(new_context=Mock(return_value=Mock(
-                    add_cookies=Mock(), new_page=Mock(return_value=Mock(set_default_timeout=Mock(), is_closed=Mock(return_value=False)))
-                )))
-
-            def __exit__(self, *args):
-                return False
-
-        pw_proxy = parse_proxy_for_playwright("https://u:p@1.2.3.4:7131")
-        ig = InstagramWebClient(cookie="sessionid=a; csrftoken=b", proxy="https://u:p@1.2.3.4:7131")
-        with patch("ig_engine.USING_CAMOUFOX", True), patch("ig_engine.Camoufox", FakeCamoufox):
-            ok, err = ig._ensure_camoufox_browser()
-        self.assertTrue(ok, err)
-        self.assertEqual(captured[0]["proxy"], pw_proxy)
-        self.assertFalse(captured[0]["geoip"])
-        ig.close()
 
     def test_paged_list_tolerates_missing_optional_fields(self):
         client = Mock(spec=PRSocialClient)

@@ -725,12 +725,6 @@ class InstagramWorkerManager:
                             notify(f"⚠️ @{account}: {res.get('error')} -> Đã tạm dừng tài khoản này.")
                         elif res["outcome"] == "rate_limited":
                             account_cooldowns[account] = time.time() + 900
-                        elif "404 cho mọi endpoint" in str(res.get("error") or ""):
-                            paused_accounts[account] = "Instagram Like API đổi endpoint (cần Like thủ công)"
-                            notify(
-                                f"⚠️ @{account}: Instagram đã đổi endpoint Like web nên bot chưa Like tự động được. "
-                                f"Hãy Like thủ công bài cần xác minh rồi bấm /ig_verify, hoặc chuyển chế độ Follow."
-                            )
                         elif consec_fails[account] >= max_consec_fail:
                             paused_accounts[account] = f"Lỗi liên tiếp {max_consec_fail} lần"
                             notify(f"⚠️ @{account} lỗi {max_consec_fail} lần liên tiếp -> Tạm dừng tài khoản này.")

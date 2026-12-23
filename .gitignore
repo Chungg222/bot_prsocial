@@ -3,6 +3,7 @@
 /.env.*
 /config.json
 /cookie.txt
+/*.har
 /Public API Documentation - PR.SOCIAL.html
 /Public API Documentation - PR.SOCIAL_files/
 *.sqlite3

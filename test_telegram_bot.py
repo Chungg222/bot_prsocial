@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -687,6 +688,35 @@ class InstagramCookieWorkerTest(unittest.TestCase):
 
 
 class InstagramEngineTest(unittest.TestCase):
+    LIKE_URL = "https://www.instagram.com/p/DhR7fDLhmM8/"
+    LIKE_ID = "4058286357700043580"
+
+    def like_page(self, *, liked=False, include_target=True):
+        items = [
+            {"pk": "123", "code": "AnotherPost", "organic_tracking_token": "wrong-token", "has_liked": True},
+        ]
+        if include_target:
+            items.append({
+                "id": f"{self.LIKE_ID}_55555", "pk": self.LIKE_ID, "code": "DhR7fDLhmM8",
+                "organic_tracking_token": "post-token", "has_liked": liked,
+            })
+        data = {
+            "require": [
+                ["DTSGInitialData", [], {"token": "dtsg123"}],
+                ["LSD", [], {"token": "lsd123"}],
+            ],
+            "sjsNonce": "page-nonce",
+            "data": {"xdt_api__v1__media__shortcode__web_info": {"items": items}},
+        }
+        return Mock(
+            status_code=200, url=self.LIKE_URL, cookies={}, headers={},
+            text=f'<script type="application/json">{json.dumps(data, separators=(",", ":"))}</script>',
+        )
+
+    def like_response(self, media_id, liked=True):
+        data = {"data": {"xig_media_like": {"media": {"id": media_id, "has_liked": liked}}}}
+        return Mock(status_code=200, text="for (;;);" + json.dumps(data), cookies={}, headers={})
+
     def test_normalize_proxy_formats(self):
         self.assertEqual(normalize_proxy_url("1.2.3.4:8080"), "http://1.2.3.4:8080")
         self.assertEqual(normalize_proxy_url("1.2.3.4:8080:user:p@ss"), "http://user:p%40ss@1.2.3.4:8080")
@@ -700,22 +730,33 @@ class InstagramEngineTest(unittest.TestCase):
             '["LSD",[],{"token":"lsd123"}]'
             '"profile_id":"55555"'
         )
-        gql_ok = {"data": {"xdt_create_friendship": {"username": "target", "friendship_status": {"following": True}}}}
         ig.session = Mock()
         ig.session.get.return_value = Mock(status_code=200, url="https://www.instagram.com/target/", text=html, cookies={})
         ig.session.post.side_effect = [
             Mock(status_code=200, text="for (;;);" + '{"data":{"xdt_create_friendship":{"username":"target","friendship_status":{"following":true}}}}', cookies={}),
-            Mock(status_code=200, json=lambda: {"status": "ok"}, cookies={}),
+            self.like_response(self.LIKE_ID),
         ]
 
         f_res = ig.follow_target("https://www.instagram.com/target/")
         self.assertTrue(f_res["ok"])
         self.assertEqual(f_res["action"], "follow")
-        self.assertEqual(gql_ok["data"]["xdt_create_friendship"]["username"], "target")
+        self.assertEqual(f_res["target"], "target")
 
-        l_res = ig.like_post("https://www.instagram.com/p/CGh4a0iRoEx/")
+        ig.session.get.return_value = self.like_page()
+        l_res = ig.like_post(self.LIKE_URL)
         self.assertTrue(l_res["ok"])
         self.assertEqual(l_res["action"], "like")
+        self.assertEqual(l_res["via"], "graphql")
+        req = ig.session.post.call_args
+        self.assertEqual(req.args[0], "https://www.instagram.com/api/graphql")
+        self.assertEqual(req.kwargs["headers"]["x-fb-entry-nonce"], "page-nonce")
+        form = req.kwargs["data"]
+        self.assertEqual(form["fb_api_req_friendly_name"], "usePolarisLikeMediaXIGLikeMutation")
+        self.assertEqual(form["doc_id"], "29239450962377927")
+        variables = json.loads(form["variables"])["input"]
+        self.assertEqual(variables["media_id"], self.LIKE_ID)
+        self.assertEqual(variables["tracking_token"], "post-token")
+        self.assertEqual(variables["container_module"], "single_post")
 
         ig.session.get.return_value = Mock(status_code=200, url="https://www.instagram.com/accounts/edit/", text="ok", cookies={})
         self.assertTrue(ig.verify_auth()["ok"])
@@ -723,16 +764,9 @@ class InstagramEngineTest(unittest.TestCase):
     def test_like_post_404_distinguishes_live_page_from_deleted_page(self):
         ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
         ig.session = Mock()
-        # Live page (HTTP 200 with media_id) + Like API 404 -> should NOT mark not_found=True
         ig.session.post.return_value = Mock(status_code=404, text="not found", cookies={}, headers={})
-        ig.session.get.return_value = Mock(
-            status_code=200,
-            url="https://www.instagram.com/p/CGh4a0iRoEx/",
-            text='"media_id":"12345678901234567"',
-            cookies={},
-            headers={},
-        )
-        live_res = ig.like_post("https://www.instagram.com/p/CGh4a0iRoEx/")
+        ig.session.get.return_value = self.like_page()
+        live_res = ig.like_post(self.LIKE_URL)
         self.assertFalse(live_res["ok"])
         self.assertFalse(live_res.get("not_found", False))
         self.assertIn("404", live_res["error"])
@@ -748,6 +782,25 @@ class InstagramEngineTest(unittest.TestCase):
         dead_res = ig.like_post("https://www.instagram.com/p/MissingPost/")
         self.assertFalse(dead_res["ok"])
         self.assertTrue(dead_res.get("not_found", False))
+        ig.session.post.assert_called_once()
+
+    def test_like_requires_confirmation_for_same_media(self):
+        ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
+        ig.session = Mock()
+        ig.session.get.return_value = self.like_page()
+        for media_id, liked in (("123", True), (self.LIKE_ID, False)):
+            with self.subTest(media_id=media_id, liked=liked):
+                ig.session.post.return_value = self.like_response(media_id, liked)
+                self.assertFalse(ig.like_post(self.LIKE_URL)["ok"])
+
+    def test_like_skips_post_if_already_liked_or_target_missing(self):
+        ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
+        ig.session = Mock()
+        ig.session.get.return_value = self.like_page(liked=True)
+        self.assertEqual(ig.like_post(self.LIKE_URL)["via"], "already_liked")
+        ig.session.get.return_value = self.like_page(include_target=False)
+        self.assertFalse(ig.like_post(self.LIKE_URL)["ok"])
+        ig.session.post.assert_not_called()
 
 
 class InteractiveMenuUXTest(unittest.TestCase):
