@@ -986,6 +986,43 @@ class InstagramEngineTest(unittest.TestCase):
 
 
 class InteractiveMenuUXTest(unittest.TestCase):
+    def test_cookie_buttons_clear_only_selected_users_cookies(self):
+        client = Mock(spec=PRSocialClient)
+        msg = private_update(1, 42, "/menu")["message"]
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                accounts = [{"username": name, "cookie": f"sessionid={name}", "proxy": "http://fixture:8080"}
+                            for name in ["all"] + [f"ig{i:02}" for i in range(10)]]
+                inbox.save_instagram_accounts(42, accounts)
+                inbox.save_instagram_accounts(43, accounts[:1])
+                def menu(action):
+                    return user_menu(msg, 42, client, None, inbox, action, True, False)
+
+                def buttons(action):
+                    return {b["text"]: b["callback_data"] for row in menu(action)[1] for b in row}
+
+                entry = buttons("menu:import")["🗑 Xóa cookie Instagram"]
+                self.assertIn(entry, buttons("menu:ig_list:1").values())
+                first = buttons(entry)
+                self.assertIn("@ig09", buttons(first["Sau ▶️"]))
+                ask = buttons(first["@all"])  # 'all' is a valid single username
+                self.assertEqual(buttons(ask["↩️ Hủy"]), first)
+                snapshot = inbox.get_instagram_account(42, "all")
+                menu(ask["🗑 Xác nhận xóa"])
+                self.assertFalse(inbox.update_instagram_session(42, snapshot, "sessionid=stale", "ok"))
+                self.assertEqual(inbox.get_instagram_account(42, "all")["proxy"], snapshot["proxy"])
+                self.assertNotIn("all", inbox.usable_instagram_names(42))
+                self.assertEqual(len(inbox.instagram_names_with_cookie(42)), 10)
+                clear_all = buttons(first["🗑 Xóa tất cả cookie"])["🗑 Xác nhận xóa"]
+                self.assertIn("10 cookie", menu(clear_all)[0])
+                self.assertIn("Không còn cookie", menu(clear_all)[0])
+                self.assertEqual(len(inbox.list_instagram_accounts(42)), 11)
+                self.assertEqual(inbox.instagram_names_with_cookie(42), [])
+                self.assertEqual(inbox.instagram_names_with_cookie(43), ["all"])
+            finally:
+                inbox.close()
+
     def test_worker_does_not_count_broken_orders_toward_target_and_records_error(self):
         client = Mock(spec=PRSocialClient)
         client.get_services.return_value = {"services": [

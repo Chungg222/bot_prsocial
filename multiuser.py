@@ -330,6 +330,23 @@ class UpdateQueue:
                      AND COALESCE(o.state, 'confirmed') = 'confirmed'""", (user_id,)
             )}
 
+    def instagram_names_with_cookie(self, user_id):
+        with self.condition:
+            return [name for (name,) in self.db.execute(
+                "SELECT username FROM instagram_accounts WHERE user_id = ? AND cookie <> '' ORDER BY username",
+                (user_id,),
+            )]
+
+    def clear_instagram_cookies(self, user_id, username=None):
+        sql = """UPDATE instagram_accounts SET cookie = '', status = 'no_cookie', last_error = '', updated_at = ?
+                 WHERE user_id = ? AND cookie <> ''"""
+        params = (int(time.time()), user_id)
+        if username is not None:
+            sql += " AND username = ?"
+            params += (username,)
+        with self.condition, self.db:
+            return self.db.execute(sql, params).rowcount
+
     def update_instagram_session(self, user_id, account, new_cookie, status=None, detail=""):
         with self.condition, self.db:
             updated = self.db.execute(

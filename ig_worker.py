@@ -83,7 +83,7 @@ def take_and_execute_ig_order(client, inbox, user_id, account, service_id, actio
             return None, None
         if automatic:
             rec = inbox.get_instagram_account(user_id, account)
-            if not rec or rec["status"] == "auth_expired" or not ready_instagram_accounts(inbox, user_id, [account]):
+            if not rec or not rec["cookie"] or rec["status"] == "auth_expired" or not ready_instagram_accounts(inbox, user_id, [account]):
                 return None, None
         order = client.get_order(service_id, account)["response"]
         result = execute_ig_order(

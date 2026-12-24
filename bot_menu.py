@@ -44,6 +44,7 @@ _EDITABLE_PREFIXES = (
     "menu:quota:",
     "menu:delay:",
     "menu:ig_list",
+    "menu:cookie:",
     "menu:services",
     "menu:accounts",
     "menu:ig_services",
@@ -119,6 +120,7 @@ def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mod
     if activated and page in {"menu:import", "menu:proxy"}:
         return [
             [button("💎 Xem đội hình IG", "menu:ig_list:1"), button("🔍 Check Cookie", "menu:ig_check")],
+            [button("🗑 Xóa cookie Instagram", "menu:cookie:list:1")],
             [button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("🏠 Menu chính", "menu:home")],
         ]
 
@@ -151,6 +153,7 @@ def ig_list_keyboard(page, total_pages, has_accounts):
     if nav:
         rows.append(nav)
     if has_accounts:
+        rows.append([button("🗑 Xóa cookie Instagram", "menu:cookie:list:1")])
         rows.append([button("🗑 Xóa toàn bộ IG", "menu:ig_remove_ask")])
     rows.append([button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("🏠 Menu chính", "menu:home")])
     return rows
@@ -158,6 +161,25 @@ def ig_list_keyboard(page, total_pages, has_accounts):
 
 def ig_remove_confirm_keyboard():
     return [[button("⚠️ Xác nhận xóa hết", "menu:ig_remove_confirm"), button("↩️ Hủy bỏ", "menu:ig_list:1")]]
+
+
+def cookie_list_menu(names, page):
+    back = [button("↩️ Đội hình IG", "menu:ig_list:1")]
+    if not names:
+        return "Không có cookie Instagram nào đã lưu trong hồ sơ của bạn.", [back]
+    pages = (len(names) + 9) // 10
+    page = min(page, pages)
+    rows = [[button(f"@{name}", f"menu:cookie:ask:{page}:{name}")]
+            for name in names[(page - 1) * 10:page * 10]]
+    nav = []
+    if page > 1:
+        nav.append(button("◀️ Trước", f"menu:cookie:list:{page - 1}"))
+    if page < pages:
+        nav.append(button("Sau ▶️", f"menu:cookie:list:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.extend([[button("🗑 Xóa tất cả cookie", f"menu:cookie:ask:{page}:*")], back])
+    return f"🗑 Xóa cookie Instagram · Trang {page}/{pages}\nChọn tài khoản hoặc xóa tất cả cookie của bạn.", rows
 
 
 def ig_pr_keyboard():

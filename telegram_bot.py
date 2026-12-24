@@ -15,6 +15,7 @@ from admin_panel import admin_screen, button
 from bot_menu import (
     MENU_COMMANDS,
     auto_next_keyboard,
+    cookie_list_menu,
     ig_list_keyboard,
     ig_pr_keyboard,
     ig_remove_confirm_keyboard,
@@ -870,7 +871,7 @@ def user_menu(message, user_id, client, webkey, inbox, action, self_service, is_
     if action == "menu:home":
         if activated:
             saved_accs = inbox.list_instagram_accounts(user_id)
-            saved_cnt = len(saved_accs)
+            saved_cnt = sum(bool(r["cookie"]) for r in saved_accs)
             eligible = [r["username"] for r in saved_accs if r.get("cookie") and r.get("status") != "auth_expired"]
             ok_cnt = len(ready_instagram_accounts(inbox, user_id, eligible))
             is_run = bool(worker_manager and worker_manager.is_running(user_id))
@@ -894,7 +895,7 @@ def user_menu(message, user_id, client, webkey, inbox, action, self_service, is_
         return HELP, _menu_kw(action, activated, self_service, is_admin, inbox, user_id, worker_manager)
     if action == "menu:profile":
         if activated and self_service:
-            saved_cnt = len(inbox.list_instagram_accounts(user_id))
+            saved_cnt = len(inbox.instagram_names_with_cookie(user_id))
             return (
                 "🔐 Hồ sơ & Bảo mật\n"
                 "──────────────\n"
@@ -942,6 +943,22 @@ def user_menu(message, user_id, client, webkey, inbox, action, self_service, is_
         pg = int(list_m[1] or 1)
         text, pages, has_accs = _ig_accounts_page_text(inbox, user_id, page=pg, per_page=10)
         return text, ig_list_keyboard(min(pg, pages), pages, has_accs)
+
+    if cookie_list := re.fullmatch(r"menu:cookie:list:([1-9][0-9]{0,4})", action):
+        return cookie_list_menu(inbox.instagram_names_with_cookie(user_id), int(cookie_list[1]))
+
+    if cookie_op := re.fullmatch(r"menu:cookie:(ask|clear):([1-9][0-9]{0,4}):(\*|[a-z0-9._]{1,30})", action):
+        operation, page, target = cookie_op.groups()
+        scope = "tất cả cookie Instagram của bạn" if target == "*" else f"cookie của @{target}"
+        if operation == "ask":
+            return (f"Xác nhận xóa {scope}?\nTên tài khoản và proxy vẫn được giữ. "
+                    "Auto IG sẽ bỏ qua tài khoản không còn cookie ở các đơn tiếp theo.",
+                    [[button("🗑 Xác nhận xóa", f"menu:cookie:clear:{page}:{target}"),
+                      button("↩️ Hủy", f"menu:cookie:list:{page}")]])
+        count = inbox.clear_instagram_cookies(user_id, None if target == "*" else target)
+        result = f"Đã xóa {scope} ({count} cookie)." if count else "Không còn cookie nào cần xóa."
+        text, keyboard = cookie_list_menu(inbox.instagram_names_with_cookie(user_id), int(page))
+        return f"{result}\n\n{text}", keyboard
 
     if action == "menu:ig_remove_ask":
         return (
@@ -1114,6 +1131,7 @@ def handle_admin(inbox, users, session, token, admin_id, user_id, update_id, mes
             [[button("✅ Xác nhận gửi", f"admin:broadcast:send:{update_id}"),
               button("↩️ Hủy", f"admin:broadcast:cancel:{update_id}")]],
         )
+
     if confirm := re.fullmatch(r"admin:broadcast:(send|cancel):([0-9]{1,19})", action):
         body = inbox.take_broadcast(user_id, int(confirm[2]), admin_id)
         if body is None:
