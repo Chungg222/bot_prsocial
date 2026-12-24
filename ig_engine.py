@@ -366,6 +366,19 @@ class InstagramWebClient:
             path in url or path in location for path in ("/accounts/login", "/challenge", "/checkpoint")
         )
 
+    @staticmethod
+    def _settings_viewer(html: str) -> dict:
+        # PolarisViewer describes the signed-in user; other IDs on the page may be unrelated.
+        for match in re.finditer(r'\[\s*"PolarisViewer"\s*,\s*\[\s*\]\s*,\s*', html):
+            try:
+                module, _ = json.JSONDecoder().raw_decode(html, match.end())
+            except ValueError:
+                continue
+            viewer = module.get("data") if isinstance(module, dict) else None
+            if isinstance(viewer, dict) and viewer.get("username") and viewer.get("id"):
+                return viewer
+        return {}
+
     def verify_auth(self) -> Dict[str, Any]:
         if not self.is_configured:
             return {"ok": False, "detail": "Chưa cấu hình Cookie Instagram (cần sessionid / csrftoken)."}
@@ -373,30 +386,35 @@ class InstagramWebClient:
         if not c.get("sessionid"):
             return {"ok": False, "auth_expired": True, "detail": "Thiếu sessionid trong Cookie Instagram."}
         try:
-            resp = self.session.get(
-                f"{IG_BASE}/api/v1/accounts/current_user/?edit=true",
-                headers=self._base_headers(mode="web_api"),
-                timeout=min(self.timeout, 15),
-                allow_redirects=True,
-            )
-            if self._needs_login(resp):
-                return {"ok": False, "auth_expired": True, "detail": "Cookie Instagram đã hết hạn hoặc bị checkpoint."}
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                except ValueError:
-                    data = {}
-                user = data.get("user") if isinstance(data, dict) and data.get("status") == "ok" else None
+            for path, mode in (("/api/v1/accounts/current_user/?edit=true", "web_api"), ("/accounts/edit/", "html")):
+                resp = self.session.get(
+                    IG_BASE + path, headers=self._base_headers(mode=mode),
+                    timeout=min(self.timeout, 15), allow_redirects=False,
+                )
+                if self._needs_login(resp):
+                    return {"ok": False, "auth_expired": True, "detail": "Instagram yêu cầu đăng nhập hoặc xác minh."}
+                if resp.status_code == 429:
+                    return {"ok": False, "rate_limited": True, "detail": "Instagram đang giới hạn tốc độ (429)."}
+                if 300 <= resp.status_code < 400:
+                    continue
+                if resp.status_code != 200:
+                    return {"ok": False, "detail": f"Instagram trả HTTP {resp.status_code}."}
+                if mode == "web_api":
+                    try:
+                        data = resp.json()
+                    except ValueError:
+                        continue
+                    user = data.get("user") if isinstance(data, dict) and data.get("status") == "ok" else None
+                else:
+                    user = self._settings_viewer(resp.text)
                 uid = str(user.get("pk") or user.get("id") or "") if isinstance(user, dict) else ""
                 if not uid.isdecimal() or int(uid) == 0:
-                    return {"ok": False, "detail": "Instagram chưa xác nhận danh tính của phiên đăng nhập."}
+                    continue
                 if c.get("ds_user_id") and c["ds_user_id"] != uid:
                     return {"ok": False, "detail": "Danh tính Instagram trả về khác với tài khoản trong cookie."}
                 self._absorb_response_cookies(resp)
                 return {"ok": True, "detail": f"Cookie hợp lệ (ds_user_id: {uid})."}
-            if resp.status_code == 429:
-                return {"ok": False, "rate_limited": True, "detail": "Instagram đang giới hạn tốc độ (429)."}
-            return {"ok": False, "detail": f"Instagram trả HTTP {resp.status_code}."}
+            return {"ok": False, "detail": "Chưa xác nhận được danh tính; chưa thể kết luận cookie hết hạn."}
         except Exception as exc:
             return {"ok": False, "detail": f"Lỗi kết nối Instagram ({type(exc).__name__})."}
 

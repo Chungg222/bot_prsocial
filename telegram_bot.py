@@ -404,6 +404,7 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
             return "⚠️ Chưa có tài khoản Instagram nào lưu cookie để kiểm tra."
         lines = ["🔍 Kết quả kiểm tra Cookie Instagram:", "──────────────"]
         ok_cnt = 0
+        rejected = 0
         for uname in targets:
             rec = saved.get(uname)
             if not rec or not rec.get("cookie"):
@@ -434,13 +435,15 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
                     if inbox.update_instagram_session(user_id, rec, ig_cli.cookie if status == "ok" else "",
                                                       status, "" if status == "ok" else detail):
                         ok_cnt += int(status == "ok")
+                        rejected += int(status == "auth_expired")
                         lines.append(f"• @{uname}: {icon} {detail}")
                     else:
                         lines.append(f"• @{uname}: Cookie hoặc proxy đã thay đổi. Hãy kiểm tra lại.")
                 finally:
                     if hasattr(ig_cli, "close"):
                         ig_cli.close()
-        lines.append(f"\nTổng kết: {ok_cnt}/{len(targets)} cookie hợp lệ.")
+        lines.append(f"\nTổng kết: {ok_cnt}/{len(targets)} cookie hợp lệ · {rejected} yêu cầu đăng nhập lại"
+                     f" · {len(targets) - ok_cnt - rejected} chưa xác nhận.")
         return "\n".join(lines)
 
     if command == "/ig_add":

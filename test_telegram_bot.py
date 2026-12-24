@@ -931,6 +931,28 @@ class InstagramEngineTest(unittest.TestCase):
         ig.session.get.return_value.json = lambda: {"status": "ok", "user": {"pk": 1000}}
         self.assertFalse(ig.verify_auth()["ok"])
 
+    def test_verify_auth_uses_only_the_settings_viewer_after_home_redirect(self):
+        ig = InstagramWebClient(cookie="sessionid=fixture; ds_user_id=999")
+        self.addCleanup(ig.close)
+        api = Mock(status_code=302, url="https://www.instagram.com/api/v1/accounts/current_user/",
+                   headers={"Location": "/"})
+        page = Mock(status_code=200, url="https://www.instagram.com/accounts/edit/", cookies={}, headers={})
+        viewer = '["PolarisViewer",[],{"data":{"username":"fixture","id":"999"}}]'
+        for html, expected in ((viewer, True), (viewer.replace("999", "888"), False),
+                               ('<form>Log in</form>{"id":"999","username":"fixture"}', False)):
+            with self.subTest(html=html), patch.object(ig.session, "get", side_effect=[api, page]) as get:
+                page.text = html
+                result = ig.verify_auth()
+                self.assertEqual(result["ok"], expected)
+                self.assertFalse(result.get("auth_expired"))
+                self.assertEqual(get.call_args.args[0], "https://www.instagram.com/accounts/edit/")
+                self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        for status, location, flag in ((302, "/accounts/login/", "auth_expired"), (429, "", "rate_limited")):
+            api.status_code, api.headers = status, {"Location": location}
+            with patch.object(ig.session, "get", return_value=api) as get:
+                self.assertTrue(ig.verify_auth()[flag])
+                get.assert_called_once()
+
     def test_like_post_404_distinguishes_live_page_from_deleted_page(self):
         ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
         ig.session = Mock()
