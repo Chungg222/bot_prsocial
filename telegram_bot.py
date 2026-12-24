@@ -157,8 +157,21 @@ def run_command(client, command, args, inbox=None, user_id=None):
         if len(args) != 2:
             raise ValueError("Cú pháp: /take <service_id> <username>")
         service, account = args
+        if inbox is not None:
+            assignment = inbox.instagram_queue(user_id)["assignment"]
+            if assignment and assignment["expires"] > time.time():
+                return f"Bạn đang giữ một đơn thủ công.\n\n{assignment['reply']}"
         order = client.get_order(positive_id(service), account)["response"]
-        return order_message(order, account)
+        reply = order_message(order, account)
+        if inbox is not None:
+            with inbox.condition:
+                state = inbox.instagram_queue(user_id)
+                state["assignment"] = {
+                    "id": order["id"], "account": account.removeprefix("@").lower(),
+                    "expires": time.time() + 600, "reply": reply, "url": order["url"],
+                }
+                inbox.save_instagram_queue(user_id, state)
+        return reply
 
     actions = {"/done": client.check_order, "/skip": client.ignore_order, "/broken": client.cancel_order}
     if command not in actions:
@@ -409,16 +422,20 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
                     res = ig_cli.verify_auth()
                     detail = res.get("detail") or ""
                     if res.get("ok"):
-                        ok_cnt += 1
-                        inbox.update_instagram_session(user_id, rec, ig_cli.cookie, "ok")
-                        lines.append(f"• @{uname}: 🟢 {detail}")
+                        status, icon = "ok", "🟢"
                     elif res.get("auth_expired"):
-                        inbox.update_instagram_session(user_id, rec, "", "auth_expired", detail)
-                        lines.append(f"• @{uname}: ❌ {detail}")
+                        status, icon = "auth_expired", "❌"
+                    elif res.get("rate_limited"):
+                        status, icon = "rate_limited", "⚠️"
                     else:
-                        if res.get("rate_limited"):
-                            inbox.update_instagram_session(user_id, rec, "", "rate_limited", detail)
                         lines.append(f"• @{uname}: ⚠️ {detail}")
+                        continue
+                    if inbox.update_instagram_session(user_id, rec, ig_cli.cookie if status == "ok" else "",
+                                                      status, "" if status == "ok" else detail):
+                        ok_cnt += int(status == "ok")
+                        lines.append(f"• @{uname}: {icon} {detail}")
+                    else:
+                        lines.append(f"• @{uname}: Cookie hoặc proxy đã thay đổi. Hãy kiểm tra lại.")
                 finally:
                     if hasattr(ig_cli, "close"):
                         ig_cli.close()
@@ -482,9 +499,11 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
         if len(args) != 1:
             raise ValueError("Dùng /ig_delay <giây> (từ 5 đến 300 giây).")
         delay = max(5, min(300, positive_id(args[0])))
-        state["delay"] = delay
-        inbox.save_instagram_queue(user_id, state)
-        return f"Đã đặt thời gian nghỉ giữa các thao tác cùng acc là {delay} giây."
+        with inbox.condition:
+            state = inbox.instagram_queue(user_id)
+            state["delay"] = delay
+            inbox.save_instagram_queue(user_id, state)
+        return f"Đã đặt thời gian nghỉ giữa hai đơn của phiên Auto IG là {delay} giây, kể cả khi đổi tài khoản."
 
     if command == "/ig_set":
         if len(args) not in {2, 3}:
@@ -494,9 +513,12 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
             mode = "like"
         if mode not in {"follow", "like", "mixed"}:
             raise ValueError("Dùng /ig_set <follow|like|tym|mixed> <số nhiệm vụ mỗi lượt> [nghỉ_giây].")
-        delay = max(5, min(300, positive_id(args[2]))) if len(args) == 3 else state.get("delay", 15)
-        state.update(mode=mode, quota=positive_id(args[1]), issued=0, next_action="like", delay=delay)
-        inbox.save_instagram_queue(user_id, state)
+        with inbox.condition:
+            state = inbox.instagram_queue(user_id)
+            if len(args) == 3:
+                state["delay"] = max(5, min(300, positive_id(args[2])))
+            state.update(mode=mode, quota=positive_id(args[1]), issued=0, next_action="like")
+            inbox.save_instagram_queue(user_id, state)
         return (f"Đã chọn {state['mode']} với {state['quota']} nhiệm vụ mỗi tài khoản trong một lượt "
                 f"(nghỉ ~{state['delay']} giây).")
 
@@ -669,6 +691,8 @@ def reply_to(message, owner_id, client, webkey=None, inbox=None, get_file=None,
                 worker_manager=worker_manager, notify=notify,
                 ig_client_factory=ig_client_factory, webkey=webkey,
             )
+        if command == "/take" and worker_manager and worker_manager.is_running(owner_id):
+            return "Auto IG đang chạy. Bấm Dừng Auto IG trước khi nhận đơn thủ công."
         return run_command(client, command, args, inbox, owner_id)
     except PRSocialAPIError as err:
         message = PR_ERRORS.get(err.code, "PR.SOCIAL đang không thể xử lý yêu cầu.")

@@ -12,7 +12,7 @@ from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 from ig_engine import InstagramWebClient
-from ig_worker import InstagramWorkerManager, take_and_execute_ig_order
+from ig_worker import InstagramWorkerManager, onboard_instagram_account, take_and_execute_ig_order
 from multiuser import UpdateQueue
 from prsocial import PRSocialAPIError, PRSocialClient
 from telegram_bot import process_users, reply_to, user_menu
@@ -78,6 +78,7 @@ class FollowEngineTest(unittest.TestCase):
                 ig.close()
         finally:
             srv.shutdown()
+            srv.server_close()
 
     def test_follow_target_handles_not_found_and_rate_limit(self):
         ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
@@ -99,6 +100,88 @@ class FollowEngineTest(unittest.TestCase):
 
 
 class MixedModeAndProxyTest(unittest.TestCase):
+    def test_replacing_cookie_while_verifying_order_or_post(self):
+        for verification in ("none", "waiting"):
+            with self.subTest(verification=verification), TemporaryDirectory() as directory:
+                inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+                try:
+                    def upload(cookie):
+                        inbox.save_instagram_accounts(42, [{"username": "alpha", "cookie": cookie}], enroll=["alpha"])
+
+                    upload("sessionid=old")
+                    pr = Mock(spec=PRSocialClient)
+                    pr.confirm_instagram_accounts.return_value = {"accounts": [{
+                        "state": verification, "post_url": "https://www.instagram.com/p/fixture/",
+                    }]}
+                    pr.get_services.return_value = {"services": [{
+                        "platform": "instagram", "action": "like", "service_id": 1, "available": 1,
+                    }]}
+                    def take(*_):
+                        upload("sessionid=new")
+                        return {"response": {"id": 1, "url": "https://www.instagram.com/p/fixture/"}}
+
+                    def reject_old(*_):
+                        upload("sessionid=new")
+                        return {"ok": False, "auth_expired": True, "error": "old session"}
+
+                    pr.get_order.side_effect = take
+                    pr.check_order.return_value = {"ok": True}
+                    def factory(cookie, proxy):
+                        ig = Mock(spec=InstagramWebClient)
+                        ig.cookie = cookie
+                        ig.execute_action.return_value = {"ok": True}
+                        ig.like_post.side_effect = reject_old
+                        return ig
+
+                    result = onboard_instagram_account(pr, inbox, 42, "alpha", ig_client_factory=factory)
+                    account = inbox.get_instagram_account(42, "alpha")
+                    self.assertEqual((account["cookie"], account["status"]), ("sessionid=new", "ok"))
+                    expected = "pending" if verification == "waiting" else "checking"
+                    self.assertEqual(result["state"], expected)
+                    self.assertEqual(inbox.instagram_onboarding(42)["alpha"][0], expected)
+                finally:
+                    inbox.close()
+
+    def test_delay_keeps_rotation_committed_after_command_started(self):
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                get = inbox.instagram_queue
+                state = dict(get(42), accounts=["a", "b"])
+                inbox.save_instagram_queue(42, state)
+                def read_before_rotation(uid):
+                    snapshot = get(uid)
+                    if snapshot["accounts"][0] == "a":
+                        inbox.save_instagram_queue(uid, dict(snapshot, accounts=["b", "a"], next_action="follow"))
+                    return snapshot
+
+                with patch.object(inbox, "instagram_queue", side_effect=read_before_rotation):
+                    reply_to(private_update(1, 42, "/ig_delay 30")["message"], 42, Mock(), inbox=inbox)
+                self.assertEqual((get(42)["delay"], get(42)["accounts"], get(42)["next_action"]),
+                                 (30, ["b", "a"], "follow"))
+            finally:
+                inbox.close()
+
+    def test_manual_pickup_cannot_overlap_auto_or_a_held_assignment(self):
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                pr = Mock(spec=PRSocialClient)
+                manager = Mock(spec=InstagramWorkerManager)
+                msg = private_update(1, 42, "/take 1 @alpha")["message"]
+                manager.is_running.return_value = True
+                reply_to(msg, 42, pr, inbox=inbox, worker_manager=manager)
+                pr.get_order.assert_not_called()
+                manager.is_running.return_value = False
+                pr.get_order.return_value = {"response": {"id": 1, "url": "https://www.instagram.com/p/fixture/"}}
+                reply_to(msg, 42, pr, inbox=inbox, worker_manager=manager)
+                self.assertEqual(inbox.instagram_queue(42)["assignment"]["account"], "alpha")
+                reply_to(msg, 42, pr, inbox=inbox, worker_manager=manager)
+                pr.get_order.assert_called_once()
+                self.assertIn("thủ công", InstagramWorkerManager().start(42, pr, None, inbox, lambda _: None))
+            finally:
+                inbox.close()
+
     def test_mixed_mode_alternates_like_and_follow_and_uses_account_proxy(self):
         proxy = "https://user:p%40ss@1.2.3.4:7131"
         client = Mock(spec=PRSocialClient)
@@ -145,8 +228,7 @@ class MixedModeAndProxyTest(unittest.TestCase):
                 state["delay"] = 1
                 inbox.save_instagram_queue(42, state)
 
-                with patch("ig_worker.jitter_delay", return_value=0.05), \
-                     patch("ig_worker._make_ig_client", side_effect=lambda *a, **kw: fake_ig) as make_mock:
+                with patch("ig_worker._make_ig_client", return_value=fake_ig) as make_mock:
                     reply_to(
                         private_update(1, 42, "/ig_run 4")["message"], 42, client,
                         inbox=inbox, worker_manager=manager, notify=notify,
@@ -158,6 +240,64 @@ class MixedModeAndProxyTest(unittest.TestCase):
                 self.assertEqual(client.check_order.call_count, 4)
                 self.assertTrue(any("Đã xử lý: 4 đơn" in m for m in notifications), notifications)
                 self.assertIn(proxy, str(make_mock.call_args_list))
+            finally:
+                manager.stop_all()
+                inbox.close()
+
+    def test_concurrent_telegram_runs_rotate_in_batches_and_wait_across_switches(self):
+        manager = InstagramWorkerManager()
+        overlap = Barrier(2, timeout=3)
+        configs = {42: (100, 10, 10), 43: (14, 3, 12)}
+        pickups = {uid: [] for uid in configs}
+        delays = {uid: [] for uid in configs}
+        done = {uid: Event() for uid in configs}
+
+        def pickup(uid, service_id, account):
+            if not pickups[uid]:
+                overlap.wait()
+            pickups[uid].append((account, service_id))
+            return {"response": {"id": len(pickups[uid]), "url": "https://www.instagram.com/p/test/", "retry_after": 1}}
+
+        def factory(cookie, proxy):
+            ig = Mock(spec=InstagramWebClient)
+            ig.cookie = cookie
+            ig.execute_action.return_value = {"ok": True}
+            return ig
+
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                with patch("ig_worker._WorkerSession.wait_between_orders", lambda run, sec: delays[run.user_id].append(sec)):
+                    for uid, (total, quota, delay) in configs.items():
+                        client = Mock(spec=PRSocialClient)
+                        client.get_instagram_limits.return_value = {"accounts": []}
+                        client.get_services.return_value = {"services": [
+                            {"platform": "instagram", "action": action, "service_id": sid, "available": 100}
+                            for action, sid in (("like", 1), ("follow", 2))
+                        ]}
+                        client.get_order.side_effect = lambda sid, acc, uid=uid: pickup(uid, sid, acc)
+                        client.check_order.return_value = {"ok": True, "status": "on_check"}
+                        accounts = [f"ig_{uid}_a", f"ig_{uid}_b"]
+                        inbox.save_instagram_accounts(uid, [
+                            {"username": name, "cookie": f"sessionid={name}"} for name in accounts
+                        ])
+                        state = inbox.instagram_queue(uid)
+                        state.update(accounts=accounts, issued=quota - 1, mode="mixed", quota=quota, delay=delay)
+                        inbox.save_instagram_queue(uid, state)
+
+                        def notify(text, uid=uid):
+                            if "Kết thúc Auto IG" in text:
+                                done[uid].set()
+
+                        reply_to(private_update(1, uid, f"/ig_run {total}")["message"], uid, client, inbox=inbox,
+                                 worker_manager=manager, notify=notify, ig_client_factory=factory)
+                    for uid, (total, quota, delay) in configs.items():
+                        self.assertTrue(done[uid].wait(8))
+                        expected = [
+                            (f"ig_{uid}_{'ab'[(i // quota) % 2]}", 1 + i % 2) for i in range(total)
+                        ]
+                        self.assertEqual(pickups[uid], expected)
+                        self.assertEqual(delays[uid], [delay] * (total - 1))
             finally:
                 manager.stop_all()
                 inbox.close()
@@ -248,6 +388,7 @@ class MixedModeAndProxyTest(unittest.TestCase):
                 old = inbox.get_instagram_account(42, "first")
                 with inbox.instagram_job(42, "first") as claimed:
                     self.assertTrue(claimed)
+                    self.assertEqual(take_and_execute_ig_order(client, inbox, 42, "second", 2, "like"), (None, None))
                     self.assertEqual(take_and_execute_ig_order(client, inbox, 43, "other_name", 2, "like"), (None, None))
                 client.get_order.assert_not_called()
                 inbox.save_instagram_accounts(42, [{"username": "first", "cookie": "sessionid=new; ds_user_id=900"}])

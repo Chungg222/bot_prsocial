@@ -233,7 +233,7 @@ class UpdateQueue:
         with self.condition:
             account = self.get_instagram_account(user_id, username)
             cookie = parse_cookie_header(account["cookie"]) if account else {}
-            identities = {("username", username.lower())}
+            identities = {("telegram_user", user_id), ("username", username.lower())}
             identities.update((name, cookie[name]) for name in ("ds_user_id", "sessionid") if cookie.get(name))
             claimed = self.running_instagram.isdisjoint(identities)
             if claimed:
@@ -319,6 +319,16 @@ class UpdateQueue:
             }
             for row in rows
         ]
+
+    def usable_instagram_names(self, user_id):
+        """Read only scheduler metadata; load the chosen account's credentials at execution."""
+        with self.condition:
+            return {name for (name,) in self.db.execute(
+                """SELECT a.username FROM instagram_accounts a LEFT JOIN instagram_onboarding o
+                     ON o.user_id = a.user_id AND o.username = a.username
+                   WHERE a.user_id = ? AND a.cookie <> '' AND a.status <> 'auth_expired'
+                     AND COALESCE(o.state, 'confirmed') = 'confirmed'""", (user_id,)
+            )}
 
     def update_instagram_session(self, user_id, account, new_cookie, status=None, detail=""):
         with self.condition, self.db:

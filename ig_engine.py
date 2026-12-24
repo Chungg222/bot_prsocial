@@ -374,22 +374,31 @@ class InstagramWebClient:
             return {"ok": False, "auth_expired": True, "detail": "Thiếu sessionid trong Cookie Instagram."}
         try:
             resp = self.session.get(
-                f"{IG_BASE}/accounts/edit/",
-                headers=self._base_headers(referer=f"{IG_BASE}/", mode="html"),
+                f"{IG_BASE}/api/v1/accounts/current_user/?edit=true",
+                headers=self._base_headers(mode="web_api"),
                 timeout=min(self.timeout, 15),
                 allow_redirects=True,
             )
-            self._absorb_response_cookies(resp)
             if self._needs_login(resp):
                 return {"ok": False, "auth_expired": True, "detail": "Cookie Instagram đã hết hạn hoặc bị checkpoint."}
             if resp.status_code == 200:
-                uid = self.get_logged_in_uid() or "-"
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = {}
+                user = data.get("user") if isinstance(data, dict) and data.get("status") == "ok" else None
+                uid = str(user.get("pk") or user.get("id") or "") if isinstance(user, dict) else ""
+                if not uid.isdecimal() or int(uid) == 0:
+                    return {"ok": False, "detail": "Instagram chưa xác nhận danh tính của phiên đăng nhập."}
+                if c.get("ds_user_id") and c["ds_user_id"] != uid:
+                    return {"ok": False, "detail": "Danh tính Instagram trả về khác với tài khoản trong cookie."}
+                self._absorb_response_cookies(resp)
                 return {"ok": True, "detail": f"Cookie hợp lệ (ds_user_id: {uid})."}
             if resp.status_code == 429:
                 return {"ok": False, "rate_limited": True, "detail": "Instagram đang giới hạn tốc độ (429)."}
             return {"ok": False, "detail": f"Instagram trả HTTP {resp.status_code}."}
         except Exception as exc:
-            return {"ok": False, "detail": f"Lỗi kết nối Instagram: {exc}"}
+            return {"ok": False, "detail": f"Lỗi kết nối Instagram ({type(exc).__name__})."}
 
     def _absorb_response_cookies(self, resp: Any) -> None:
         if not self.cookie or resp.status_code != 200 or self._needs_login(resp):

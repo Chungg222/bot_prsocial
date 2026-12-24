@@ -836,15 +836,14 @@ class InstagramCookieWorkerTest(unittest.TestCase):
                 state["delay"] = 1
                 inbox.save_instagram_queue(42, state)
 
-                with patch("ig_worker.jitter_delay", return_value=0.05):
-                    start_msg = reply_to(
-                        private_update(1, 42, "/ig_run 2")["message"],
-                        42, client, inbox=inbox,
-                        worker_manager=manager, notify=notify,
-                        ig_client_factory=lambda **_kw: fake_ig,
-                    )
-                    self.assertIn("Đã bật Auto IG", start_msg)
-                    self.assertTrue(done_event.wait(5))
+                start_msg = reply_to(
+                    private_update(1, 42, "/ig_run 2")["message"],
+                    42, client, inbox=inbox,
+                    worker_manager=manager, notify=notify,
+                    ig_client_factory=lambda **_kw: fake_ig,
+                )
+                self.assertIn("Đã bật Auto IG", start_msg)
+                self.assertTrue(done_event.wait(5))
 
                 self.assertEqual(client.check_order.call_count, 2)
                 self.assertTrue(any("Đã xử lý: 2 đơn" in msg for msg in notifications))
@@ -924,8 +923,13 @@ class InstagramEngineTest(unittest.TestCase):
         self.assertEqual(variables["tracking_token"], "post-token")
         self.assertEqual(variables["container_module"], "single_post")
 
-        ig.session.get.return_value = Mock(status_code=200, url="https://www.instagram.com/accounts/edit/", text="ok", cookies={})
+        ig.session.get.return_value = Mock(status_code=200, json=lambda: {"status": "ok", "user": {"pk": 999}}, cookies={})
         self.assertTrue(ig.verify_auth()["ok"])
+        self.assertIn("/accounts/current_user/", ig.session.get.call_args.args[0])
+        ig.session.get.return_value.json = Mock(side_effect=ValueError)
+        self.assertFalse(ig.verify_auth()["ok"])
+        ig.session.get.return_value.json = lambda: {"status": "ok", "user": {"pk": 1000}}
+        self.assertFalse(ig.verify_auth()["ok"])
 
     def test_like_post_404_distinguishes_live_page_from_deleted_page(self):
         ig = InstagramWebClient(cookie="sessionid=abc; csrftoken=tok; ds_user_id=999")
@@ -1019,14 +1023,13 @@ class InteractiveMenuUXTest(unittest.TestCase):
                 state["delay"] = 1
                 inbox.save_instagram_queue(42, state)
 
-                with patch("ig_worker.jitter_delay", return_value=0.05):
-                    reply_to(
-                        private_update(1, 42, "/ig_run 1")["message"],
-                        42, client, inbox=inbox,
-                        worker_manager=manager, notify=notify,
-                        ig_client_factory=lambda **_kw: fake_ig,
-                    )
-                    self.assertTrue(done_event.wait(5))
+                reply_to(
+                    private_update(1, 42, "/ig_run 1")["message"],
+                    42, client, inbox=inbox,
+                    worker_manager=manager, notify=notify,
+                    ig_client_factory=lambda **_kw: fake_ig,
+                )
+                self.assertTrue(done_event.wait(5))
 
                 client.cancel_order.assert_called_once_with(500, "ig_u1")
                 client.check_order.assert_called_once_with(501, "ig_u1")
