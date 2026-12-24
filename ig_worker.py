@@ -805,7 +805,7 @@ class InstagramWorkerManager:
                     if "pickup" not in trace.stages:
                         trace.stage("pickup", ok=False, status=err.status_code, code=err.code,
                                     detail=err.data.get("detail") or err.data.get("error") or str(err))
-                    emit_order_failure(trace, notify=notify)
+                    emit_order_failure(trace, show_details=inbox.shows_order_logs(worker.user_id), notify=notify)
                     retry = int(err.retry_after or 60)
                     if err.code in {"api_token_invalid", "platform_not_allowed"}:
                         stop_reason = f"Dừng Auto IG: {err.code}."
@@ -864,10 +864,10 @@ class InstagramWorkerManager:
                 if not res:
                     paused_accounts[account] = "Thiếu cookie"
                     trace.stage("ig_context", ok=False, code="missing_cookie", detail="Không có cookie Instagram cho tài khoản này.")
-                    emit_order_failure(trace, notify=notify)
+                    emit_order_failure(trace, show_details=inbox.shows_order_logs(worker.user_id), notify=notify)
                     continue
                 if not res.get("ok"):
-                    emit_order_failure(trace, notify=notify)
+                    emit_order_failure(trace, show_details=inbox.shows_order_logs(worker.user_id), notify=notify)
 
                 warning = None
                 with worker.lock:

@@ -1,4 +1,4 @@
-"""Log chi tiết từng đơn Instagram bị lỗi — bật mặc định cho mọi người dùng bot.
+"""Log chi tiết từng đơn lỗi Instagram; chỉ tự hiển thị trong chat khi người dùng bật.
 
 Chỉ ghi dữ liệu không nhạy cảm: mã phiên, mã đơn, tài khoản, tuyến proxy dạng hash,
 mã PR.SOCIAL dạng hash, bước xử lý, HTTP status và mã lỗi từ dịch vụ. Không lưu
@@ -156,7 +156,6 @@ class OrderLogStore:
 
 
 ORDER_LOG = OrderLogStore()
-ORDER_LOG_ENABLED = True
 
 
 def format_stage(name: str, info: Dict[str, Any]) -> str:
@@ -198,7 +197,7 @@ def format_failure_message(record: Dict[str, Any]) -> str:
 def format_user_log(user_id: int, limit: int = 6) -> str:
     records = ORDER_LOG.recent(user_id, limit)
     if not records:
-        return "Chưa có đơn lỗi nào được ghi nhận (log lỗi đơn bật mặc định cho mọi người dùng)."
+        return "Chưa có đơn lỗi nào được ghi nhận."
     blocks = [format_failure_message(rec) for rec in reversed(records)]
     header = f"📋 Log {len(blocks)} đơn lỗi gần nhất của bạn (mới nhất trước):"
     text = header + "\n\n" + "\n────────────\n".join(blocks)
@@ -206,21 +205,20 @@ def format_user_log(user_id: int, limit: int = 6) -> str:
     return text[:3500]
 
 
-def emit_order_failure(trace: OrderTrace, *, notify=None) -> str:
-    """Lưu, in ra log máy chủ và gửi chi tiết lỗi cho đúng người dùng của phiên."""
+def emit_order_failure(trace: OrderTrace, *, show_details=False, notify=None) -> str:
+    """Ghi log chẩn đoán; chỉ trả/gửi bản chi tiết khi đã bật hiển thị."""
     record = trace.snapshot()
-    if ORDER_LOG_ENABLED:
-        ORDER_LOG.add(record)
-        # ASCII-safe: không bao giờ làm worker chết trên console Windows (cp1258/cp1252).
+    ORDER_LOG.add(record)
+    try:
+        print("[ORDER_FAIL] " + json.dumps(record, ensure_ascii=True, separators=(",", ":")), flush=True)
+    except (OSError, UnicodeError):
+        pass
+    if not show_details:
+        return ""
+    message = format_failure_message(record)
+    if notify is not None:
         try:
-            print("[ORDER_FAIL] " + json.dumps(record, ensure_ascii=True, separators=(",", ":")), flush=True)
-        except (OSError, UnicodeError):
+            notify(message)
+        except Exception:
             pass
-        message = format_failure_message(record)
-        if notify is not None:
-            try:
-                notify(message)
-            except Exception:
-                pass
-        return message
-    return ""
+    return message

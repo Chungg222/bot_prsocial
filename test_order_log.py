@@ -1,4 +1,4 @@
-"""Kiểm thử log chi tiết từng đơn lỗi (bật mặc định, không lộ thông tin nhạy cảm)."""
+"""Kiểm thử ghi log và tùy chọn hiển thị log theo hồ sơ Telegram."""
 
 import json
 import threading
@@ -12,9 +12,9 @@ from unittest.mock import Mock, patch
 from ig_engine import InstagramWebClient
 from ig_worker import InstagramWorkerManager
 from multiuser import UpdateQueue
-from order_log import ORDER_LOG, ORDER_LOG_ENABLED, OrderTrace, emit_order_failure, format_user_log, route_tag
+from order_log import ORDER_LOG, OrderTrace, emit_order_failure, format_user_log, route_tag
 from prsocial import PRSocialAPIError, PRSocialClient
-from telegram_bot import reply_to
+from telegram_bot import reply_to, user_menu
 
 
 class OrderDiagnosticsTest(unittest.TestCase):
@@ -24,8 +24,7 @@ class OrderDiagnosticsTest(unittest.TestCase):
     def tearDown(self):
         ORDER_LOG.clear()
 
-    def test_enabled_by_default_and_report_failure_pins_point_of_failure(self):
-        self.assertTrue(ORDER_LOG_ENABLED)
+    def test_report_failure_pins_point_of_failure_when_display_is_enabled(self):
         trace = OrderTrace(42, "acc_a", session="U42-test", mode="auto",
                            proxy="socks5://user:SECRETPASS@10.0.0.9:1080",
                            api_token="prsa_SUPERSECRET_TOKEN")
@@ -39,7 +38,7 @@ class OrderDiagnosticsTest(unittest.TestCase):
 
         notices = []
         with patch("builtins.print") as printer:
-            message = emit_order_failure(trace, notify=notices.append)
+            message = emit_order_failure(trace, show_details=True, notify=notices.append)
 
         printed = printer.call_args.args[0]
         payload = json.loads(printed.split("[ORDER_FAIL] ", 1)[1])
@@ -60,6 +59,33 @@ class OrderDiagnosticsTest(unittest.TestCase):
             self.assertNotIn("socks5://", text)
         self.assertIn("Chưa có đơn lỗi", format_user_log(99))
 
+    def test_display_off_by_default_and_preference_survives_restart(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            message = {"chat": {"type": "private", "id": 42}, "from": {"id": 42}, "text": "/ig_error_log on"}
+            client = Mock(spec=PRSocialClient)
+            try:
+                inbox.save_instagram_queue(42, inbox.instagram_queue(42))
+                self.assertFalse(inbox.shows_order_logs(42))
+                notify = Mock()
+                with patch("builtins.print"):
+                    self.assertEqual(emit_order_failure(OrderTrace(42, "ig"), notify=notify), "")
+                notify.assert_not_called()
+                self.assertTrue(ORDER_LOG.recent(42))
+                self.assertIn("Đã bật", reply_to(message, 42, client, inbox=inbox))
+            finally:
+                inbox.close()
+            inbox = UpdateQueue(path)
+            try:
+                self.assertTrue(inbox.shows_order_logs(42))
+                self.assertFalse(inbox.shows_order_logs(43))
+                _, keyboard = user_menu(message, 42, client, None, inbox, "menu:log:off", False, False)
+                self.assertFalse(inbox.shows_order_logs(42))
+                self.assertIn("menu:log:on", [b["callback_data"] for row in keyboard for b in row])
+            finally:
+                inbox.close()
+
     def test_pickup_failure_is_logged_for_correct_user_only(self):
         manager = InstagramWorkerManager()
         logged, notices = Event(), []
@@ -75,6 +101,7 @@ class OrderDiagnosticsTest(unittest.TestCase):
             inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
             try:
                 inbox.save_instagram_accounts(42, [{"username": "ig_42", "cookie": "sessionid=SECRET1"}])
+                inbox.set_order_log_display(42, True)
                 state = inbox.instagram_queue(42)
                 state.update(accounts=["ig_42"], mode="follow")
                 inbox.save_instagram_queue(42, state)
@@ -152,7 +179,7 @@ class OrderDiagnosticsTest(unittest.TestCase):
                 trace.identity = ig.diagnostic["identity"]
                 notices = []
                 with patch("builtins.print"):
-                    message = emit_order_failure(trace, notify=notices.append)
+                    message = emit_order_failure(trace, show_details=True, notify=notices.append)
                 self.assertEqual(ig.diagnostic["stage"], "ig_action")
                 self.assertEqual(ig.diagnostic["error_code"], "field_exception")
                 self.assertEqual(ig.diagnostic["identity"], "khớp")
@@ -200,6 +227,7 @@ class OrderDiagnosticsTest(unittest.TestCase):
             try:
                 for uid in (42, 43):
                     account = f"ig_{uid}"
+                    inbox.set_order_log_display(uid, True)
                     inbox.save_instagram_accounts(uid, [{
                         "username": account, "cookie": igs[uid].cookie,
                         "proxy": "" if uid == 42 else "http://user:PASS@10.1.2.3:8080",

@@ -80,6 +80,7 @@ class UpdateQueue:
             );
             CREATE TABLE IF NOT EXISTS blocked_users (user_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS instagram_queue (user_id INTEGER PRIMARY KEY, state TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS instagram_log_subscribers (user_id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS instagram_accounts (
                 user_id INTEGER NOT NULL,
                 username TEXT NOT NULL,
@@ -150,6 +151,19 @@ class UpdateQueue:
             self.db.execute("DELETE FROM instagram_accounts WHERE user_id = ?", (user_id,))
             self.db.execute("DELETE FROM instagram_onboarding WHERE user_id = ?", (user_id,))
             self.db.execute("DELETE FROM instagram_order_reports WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM instagram_log_subscribers WHERE user_id = ?", (user_id,))
+
+    def shows_order_logs(self, user_id):
+        with self.condition:
+            return self.db.execute("SELECT 1 FROM instagram_log_subscribers WHERE user_id = ?",
+                                   (user_id,)).fetchone() is not None
+
+    def set_order_log_display(self, user_id, enabled):
+        with self.condition, self.db:
+            if enabled:
+                self.db.execute("INSERT OR IGNORE INTO instagram_log_subscribers VALUES (?)", (user_id,))
+            else:
+                self.db.execute("DELETE FROM instagram_log_subscribers WHERE user_id = ?", (user_id,))
 
     def instagram_queue(self, user_id):
         with self.condition:

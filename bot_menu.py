@@ -42,6 +42,7 @@ MENU_PAGES = {
 }
 
 _EDITABLE_PREFIXES = (
+    "menu:log:",
     "menu:mode:",
     "menu:quota:",
     "menu:delay:",
@@ -65,7 +66,8 @@ def _ig_primary_row(ig_running):
     return [button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("▶️ Chạy 1 đơn", "menu:next")]
 
 
-def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mode="mixed", quota=1, delay=15):
+def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mode="mixed", quota=1, delay=15,
+                  show_order_logs=False):
     home = [button("🏠 Menu chính", "menu:home")]
     instagram = [button("📷 Trung tâm IG", "menu:instagram")]
     if page == "menu:home":
@@ -110,6 +112,8 @@ def menu_keyboard(page, activated, self_service, admin, *, ig_running=False, mod
             [button(f"{'✅ ' if mode == key else ''}{lbl}", f"menu:mode:{key}") for key, lbl in mode_labels],
             [button(f"{'✅ ' if quota == c else ''}{c} đơn", f"menu:quota:{c}") for c in (1, 2, 3, 5, 10)],
             [button(f"{'✅ ' if delay == s else ''}⏱ {s}s", f"menu:delay:{s}") for s in (5, 10, 15, 30)],
+            [button("🔕 Tắt tự gửi log đơn lỗi", "menu:log:off") if show_order_logs else
+             button("🔔 Bật tự gửi log đơn lỗi", "menu:log:on")],
             [button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("🏠 Menu chính", "menu:home")],
         ]
 

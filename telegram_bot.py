@@ -54,7 +54,8 @@ Dán trực tiếp hoặc gửi file `.txt` (tự nhận diện & xóa tin nhắ
 Bot tự liên kết và xác minh trên PR.SOCIAL. Xem trạng thái trong Đội hình IG.
 
 ⌨️ Lệnh nhanh:
-• /ig_run [số_đơn] · /ig_stop · /ig_auto_status · /ig_error_log [số]
+• /ig_run [số_đơn] · /ig_stop · /ig_auto_status
+• /ig_error_log [số] để xem; /ig_error_log on hoặc off để bật/tắt tự gửi log (mặc định tắt).
 • /ig_next · /ig_check [user] · /ig_verify [user|all]
 • /services · /accounts · /id"""
 
@@ -574,10 +575,17 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
         return worker_manager.status_text(user_id)
 
     if command == "/ig_error_log":
+        usage = "Dùng /ig_error_log [số_đơn|on|off]."
+        if len(args) > 1:
+            raise ValueError(usage)
+        if args and args[0].lower() in {"on", "off"}:
+            enabled = args[0].lower() == "on"
+            inbox.set_order_log_display(user_id, enabled)
+            return "Đã bật tự gửi log đơn lỗi." if enabled else "Đã tắt tự gửi log đơn lỗi."
         try:
             limit = positive_id(args[0]) if args else 6
         except ValueError:
-            raise ValueError("Dùng /ig_error_log [số_đơn].") from None
+            raise ValueError(usage) from None
         return format_user_log(user_id, min(limit, 20))
 
     if assignment := state["assignment"]:
@@ -664,7 +672,7 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
             detail = f"⚠️ @{account}: {auto_res['error']} (đơn #{order['id']}). {pr_note}"
         else:
             detail = f"⏭ Không thực hiện được đơn #{order['id']} (@{account}): {auto_res['error']} {pr_note}"
-        log_text = emit_order_failure(trace)
+        log_text = emit_order_failure(trace, show_details=inbox.shows_order_logs(user_id))
         return detail + ("\n\n" + log_text if log_text else "")
 
     reply = order_message(order, account)
@@ -870,6 +878,7 @@ def _menu_kw(page, activated, self_service, is_admin, inbox, user_id, worker_man
         mode=state.get("mode", "mixed"),
         quota=int(state.get("quota", 1)),
         delay=int(state.get("delay", 15)),
+        show_order_logs=page == "menu:settings" and activated and inbox.shows_order_logs(user_id),
     )
 
 
@@ -1046,7 +1055,9 @@ def user_menu(message, user_id, client, webkey, inbox, action, self_service, is_
                 "menu:ig_run", "menu:ig_stop", "menu:ig_auto_status", "menu:ig_error_log"}
     page = "menu:instagram" if action in ig_pages else "menu:home"
 
-    if mode := re.fullmatch(r"menu:mode:(follow|like|mixed)", action):
+    if action in {"menu:log:on", "menu:log:off"}:
+        command, page = f"/ig_error_log {action.rsplit(':', 1)[1]}", "menu:settings"
+    elif mode := re.fullmatch(r"menu:mode:(follow|like|mixed)", action):
         command, page = f"/ig_set {mode[1]} {state['quota']} {state['delay']}", "menu:settings"
     elif quota := re.fullmatch(r"menu:quota:(1|2|3|5|10)", action):
         command, page = f"/ig_set {state['mode']} {quota[1]} {state['delay']}", "menu:settings"
@@ -1313,7 +1324,7 @@ def sync_bot_commands(session, token):
         {"command": "ig_run", "description": "Bật Auto Instagram bằng cookie"},
         {"command": "ig_stop", "description": "Dừng Auto Instagram"},
         {"command": "ig_auto_status", "description": "Xem tiến độ Auto Instagram"},
-        {"command": "ig_error_log", "description": "Xem log chi tiết đơn Instagram bị lỗi"},
+        {"command": "ig_error_log", "description": "Xem log đơn lỗi; dùng on/off để bật/tắt tự gửi"},
         {"command": "ig_next", "description": "Chạy nhanh 1 đơn Instagram"},
         {"command": "ig_accounts", "description": "Danh sách cookie & proxy IG"},
         {"command": "ig_check", "description": "Kiểm tra cookie Instagram"},
