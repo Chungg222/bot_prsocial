@@ -38,6 +38,7 @@ from ig_worker import (
     settle_instagram_report, take_and_execute_ig_order,
 )
 from multiuser import IG_CREDENTIAL_WARNING, UpdateQueue, has_instagram_cookie, instagram_names, load_users
+from order_log import OrderTrace, emit_order_failure, format_user_log
 from prsocial import PRSocialAPIError, PRSocialClient, load_config
 from webkey import WebKeyGate, verify_endpoint
 
@@ -53,7 +54,7 @@ Dán trực tiếp hoặc gửi file `.txt` (tự nhận diện & xóa tin nhắ
 Bot tự liên kết và xác minh trên PR.SOCIAL. Xem trạng thái trong Đội hình IG.
 
 ⌨️ Lệnh nhanh:
-• /ig_run [số_đơn] · /ig_stop · /ig_auto_status
+• /ig_run [số_đơn] · /ig_stop · /ig_auto_status · /ig_error_log [số]
 • /ig_next · /ig_check [user] · /ig_verify [user|all]
 • /services · /accounts · /id"""
 
@@ -572,6 +573,13 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
             return "Auto IG đang tắt."
         return worker_manager.status_text(user_id)
 
+    if command == "/ig_error_log":
+        try:
+            limit = positive_id(args[0]) if args else 6
+        except ValueError:
+            raise ValueError("Dùng /ig_error_log [số_đơn].") from None
+        return format_user_log(user_id, min(limit, 20))
+
     if assignment := state["assignment"]:
         remaining = int(assignment["expires"] - time.time())
         if remaining > 0:
@@ -604,11 +612,22 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
         action = "follow" if action == "like" else "like"
     if action not in available:
         return "Hiện chưa có đơn Instagram cho lựa chọn này."
+    acc_rec = inbox.get_instagram_account(user_id, account) or {}
+    trace = OrderTrace(
+        user_id, account, mode="manual",
+        proxy=acc_rec.get("proxy", ""), api_token=getattr(client, "api_token", ""),
+    )
+    trace.set_order(None, action)
     try:
         order, auto_res = take_and_execute_ig_order(
-            client, inbox, user_id, account, available[action], action, ig_client_factory=ig_client_factory,
+            client, inbox, user_id, account, available[action], action,
+            ig_client_factory=ig_client_factory, trace=trace,
         )
     except PRSocialAPIError as err:
+        if "pickup" not in trace.stages:
+            trace.stage("pickup", ok=False, status=err.status_code, code=err.code,
+                        detail=err.data.get("detail") or err.data.get("error") or str(err))
+            emit_order_failure(trace)
         if err.code not in {"account_not_linked", "account_not_confirmed"}:
             raise
         inbox.set_instagram_onboarding(user_id, account, "pending", "Đang kiểm tra lại trên PR.SOCIAL.", 0)
@@ -640,10 +659,13 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
         release = auto_res.get("release", {})
         pr_note = "Đã báo kết quả về PR.SOCIAL." if release.get("ok") else str(release.get("error") or "")
         if auto_res["outcome"] == "broken":
-            return f"🔗 Đơn #{order['id']} (@{account}) bị lỗi link hỏng (404). {pr_note}"
-        if auto_res["outcome"] == "auth_expired":
-            return f"⚠️ @{account}: {auto_res['error']} (đơn #{order['id']}). {pr_note}"
-        return f"⏭ Không thực hiện được đơn #{order['id']} (@{account}): {auto_res['error']} {pr_note}"
+            detail = f"🔗 Đơn #{order['id']} (@{account}) bị lỗi link hỏng (404). {pr_note}"
+        elif auto_res["outcome"] == "auth_expired":
+            detail = f"⚠️ @{account}: {auto_res['error']} (đơn #{order['id']}). {pr_note}"
+        else:
+            detail = f"⏭ Không thực hiện được đơn #{order['id']} (@{account}): {auto_res['error']} {pr_note}"
+        log_text = emit_order_failure(trace)
+        return detail + ("\n\n" + log_text if log_text else "")
 
     reply = order_message(order, account)
     state["assignment"] = {"id": order["id"], "account": account, "expires": time.time() + 600,
@@ -678,7 +700,7 @@ def reply_to(message, owner_id, client, webkey=None, inbox=None, get_file=None,
             return IG_CREDENTIAL_WARNING
         if "ig_payload" not in message and command not in {"/ig_add", "/ig_proxy", "/ig_proxy_add"} and any(len(arg) > 256 for arg in args):
             raise ValueError("Đối số quá dài. Hãy dùng tên tài khoản.")
-        if webkey is not None and command not in {"/start", "/help"}:
+        if webkey is not None and command not in {"/start", "/help", "/ig_stop", "/ig_auto_status", "/ig_error_log"}:
             denial = webkey.denial()
             if denial is not None:
                 return denial
@@ -686,7 +708,7 @@ def reply_to(message, owner_id, client, webkey=None, inbox=None, get_file=None,
             "/ig_queue", "/ig_add", "/ig_proxy", "/ig_proxy_add",
             "/ig_accounts", "/ig_check", "/ig_set", "/ig_delay",
             "/ig_remove", "/ig_skip_account", "/ig_next",
-            "/ig_run", "/ig_stop", "/ig_auto_status",
+            "/ig_run", "/ig_stop", "/ig_auto_status", "/ig_error_log",
             "/ig_status", "/ig_verify", "/ig_confirm", "/ig_limits",
         }
         if inbox is not None and command in ig_commands:
@@ -1021,7 +1043,7 @@ def user_menu(message, user_id, client, webkey, inbox, action, self_service, is_
     command = MENU_COMMANDS.get(action)
     ig_pages = {"menu:next", "menu:skip_account", "menu:status", "menu:limits", "menu:verify",
                 "menu:ig_verify_all", "menu:ig_accounts", "menu:ig_services", "menu:ig_check",
-                "menu:ig_run", "menu:ig_stop", "menu:ig_auto_status"}
+                "menu:ig_run", "menu:ig_stop", "menu:ig_auto_status", "menu:ig_error_log"}
     page = "menu:instagram" if action in ig_pages else "menu:home"
 
     if mode := re.fullmatch(r"menu:mode:(follow|like|mixed)", action):
@@ -1077,6 +1099,10 @@ def _resume_instagram_report(inbox, client, user_id, report):
     if outcome == "report_pending":
         return None
     if outcome == "report_failed":
+        trace = OrderTrace(user_id, account, mode="auto")
+        trace.set_order(order_id)
+        trace.stage("report", ok=False, code="report_failed", detail=result["error"])
+        emit_order_failure(trace)
         return f"⚠️ Đơn #{order_id} (@{account}): {result['error']}"
     verdict = {
         "on_check": "đã gửi lại thành công; PR.SOCIAL đang kiểm tra.",
@@ -1287,6 +1313,7 @@ def sync_bot_commands(session, token):
         {"command": "ig_run", "description": "Bật Auto Instagram bằng cookie"},
         {"command": "ig_stop", "description": "Dừng Auto Instagram"},
         {"command": "ig_auto_status", "description": "Xem tiến độ Auto Instagram"},
+        {"command": "ig_error_log", "description": "Xem log chi tiết đơn Instagram bị lỗi"},
         {"command": "ig_next", "description": "Chạy nhanh 1 đơn Instagram"},
         {"command": "ig_accounts", "description": "Danh sách cookie & proxy IG"},
         {"command": "ig_check", "description": "Kiểm tra cookie Instagram"},

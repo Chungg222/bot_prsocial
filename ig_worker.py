@@ -8,7 +8,9 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ig_engine import InstagramWebClient
+from order_log import OrderTrace, emit_order_failure, session_tag
 from prsocial import PRSocialAPIError, PRSocialClient
+from webkey import UNAVAILABLE as WEBKEY_UNAVAILABLE
 
 
 def format_duration(seconds: float) -> str:
@@ -37,22 +39,54 @@ def _report_scope(client):
     return hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) and token else ""
 
 
-def settle_instagram_report(client, inbox, user_id, account, order_id, operation, key_scope, expires):
+def _call_pr_stage(trace: Optional[OrderTrace], stage: str, method, *args, **kwargs):
+    """Ghi lại HTTP status / mã lỗi cho một bước gọi PR.SOCIAL."""
+    started = time.time()
+    try:
+        response = method(*args, **kwargs)
+    except PRSocialAPIError as err:
+        if trace is not None:
+            trace.stage(stage, ok=False, status=err.status_code, code=err.code,
+                        detail=err.data.get("detail") or err.data.get("error") or str(err),
+                        elapsed=time.time() - started)
+        raise
+    except Exception as err:
+        if trace is not None:
+            trace.stage(stage, ok=False, status=0, code=type(err).__name__,
+                        detail=str(err), elapsed=time.time() - started)
+        raise
+    if trace is not None:
+        trace.stage(stage, ok=True, status=200,
+                    detail=response.get("status") if isinstance(response, dict) else "",
+                    elapsed=time.time() - started)
+    return response
+
+
+def settle_instagram_report(client, inbox, user_id, account, order_id, operation, key_scope, expires, *, trace=None):
     """Gửi lại kết quả PR.SOCIAL nếu cần, không lặp lại thao tác Instagram."""
     now = int(time.time())
     if key_scope != _report_scope(client):
         inbox.finish_instagram_report(user_id, account, order_id)
+        if trace is not None:
+            trace.stage("report", ok=False, code="key_changed", detail="API key đã thay đổi từ lúc nhận đơn.")
         return {"outcome": "report_failed", "error": "API key đã thay đổi từ lúc nhận đơn."}
     if now >= expires:
         inbox.finish_instagram_report(user_id, account, order_id)
+        if trace is not None:
+            trace.stage("report", ok=False, code="order_expired", detail="Đơn đã hết hạn trước khi báo cáo.")
         return {"outcome": "report_failed", "error": "Đơn đã hết hạn trước khi PR.SOCIAL xác nhận kết quả."}
 
+    started = time.time()
     try:
         method = {"check": client.check_order, "ignore": client.ignore_order, "cancel": client.cancel_order}[operation]
-        response = method(order_id, account)
+        response = _call_pr_stage(trace, "report", method, order_id, account)
         if response.get("ok") is not True:
             raise PRSocialAPIError("invalid_response")
     except PRSocialAPIError as err:
+        if trace is not None and not trace.stages.get("report"):
+            trace.stage("report", ok=False, status=err.status_code, code=err.code,
+                        detail=err.data.get("detail") or err.data.get("error") or str(err),
+                        elapsed=time.time() - started)
         retryable = (
             err.status_code == 429 or err.status_code >= 500
             or err.code in {"network_error", "invalid_response", "unexpected_payload", "service_unavailable", "flood"}
@@ -71,13 +105,15 @@ def settle_instagram_report(client, inbox, user_id, account, order_id, operation
             "reward": response.get("reward"), "check_res": response}
 
 
-def _report_instagram_order(client, inbox, user_id, account, order_id, operation, expires):
+def _report_instagram_order(client, inbox, user_id, account, order_id, operation, expires, *, trace=None):
     key_scope = _report_scope(client)
     inbox.save_instagram_report(user_id, account, order_id, operation, key_scope, expires, min(expires, int(time.time()) + 120))
-    return settle_instagram_report(client, inbox, user_id, account, order_id, operation, key_scope, expires)
+    return settle_instagram_report(client, inbox, user_id, account, order_id, operation, key_scope, expires, trace=trace)
 
 
-def take_and_execute_ig_order(client, inbox, user_id, account, service_id, action, *, ig_client_factory=None, automatic=False):
+def take_and_execute_ig_order(
+    client, inbox, user_id, account, service_id, action, *, ig_client_factory=None, automatic=False, trace=None,
+):
     with inbox.instagram_job(user_id, account) as claimed:
         if not claimed or account in inbox.pending_instagram_reports(user_id):
             return None, None
@@ -85,14 +121,51 @@ def take_and_execute_ig_order(client, inbox, user_id, account, service_id, actio
             rec = inbox.get_instagram_account(user_id, account)
             if not rec or not rec["cookie"] or rec["status"] == "auth_expired" or not ready_instagram_accounts(inbox, user_id, [account]):
                 return None, None
-        order = client.get_order(service_id, account)["response"]
+        order = _call_pr_stage(trace, "pickup", client.get_order, service_id, account)["response"]
         result = execute_ig_order(
             client, inbox, user_id, dict(order, action=order.get("action") or action), account,
-            ig_client_factory=ig_client_factory,
+            ig_client_factory=ig_client_factory, trace=trace,
         )
         if automatic and result is None:
-            _report_instagram_order(client, inbox, user_id, account, order["id"], "ignore", int(time.time()) + 600)
+            _report_instagram_order(client, inbox, user_id, account, order["id"], "ignore", int(time.time()) + 600, trace=trace)
         return order, result
+
+
+def _record_ig_diagnostic(trace: Optional[OrderTrace], ig_client, res: Dict[str, Any], started: float) -> None:
+    """Sao chép bước/HTTP status/mã lỗi từ InstagramWebClient vào trace của đơn."""
+    if trace is None:
+        return
+    diag = getattr(ig_client, "diagnostic", None)
+    diag = diag if isinstance(diag, dict) else {}
+    code = diag.get("error_code") if isinstance(diag.get("error_code"), str) else ""
+    if res.get("not_found") and not code:
+        code = "not_found"
+    elif res.get("auth_expired") and not code:
+        code = "auth_expired"
+    elif res.get("rate_limited") and not code:
+        code = "rate_limited"
+    elif res.get("field_exception") and not code:
+        code = "field_exception"
+    elif not res.get("ok") and not code:
+        code = "ig_error"
+    if isinstance(diag.get("identity"), str) and diag["identity"]:
+        trace.identity = diag["identity"]
+    elif isinstance(diag.get("actor_id"), str) and diag["actor_id"]:
+        trace.identity = f"uid {diag['actor_id']}"
+    ok = bool(res.get("ok"))
+    status = diag.get("http_status") if isinstance(diag.get("http_status"), int) else None
+    context_failed = not ok and diag.get("stage") == "ig_context"
+    if ok:
+        trace.stage("ig_context", ok=True, status=200, code="ok", elapsed=time.time() - started)
+        trace.stage("ig_action", ok=True, status=status, code="ok", elapsed=time.time() - started)
+    elif context_failed:
+        trace.stage("ig_context", ok=False, status=status, code=code or "ig_error",
+                    detail=res.get("error", ""), elapsed=time.time() - started)
+    else:
+        if not trace.stages.get("ig_context"):
+            trace.stage("ig_context", ok=True, status=200, code="ok", elapsed=time.time() - started)
+        trace.stage("ig_action", ok=False, status=status, code=code or "ig_error",
+                    detail=res.get("error", ""), elapsed=time.time() - started)
 
 
 def _run_instagram_action(ig_client, action, url):
@@ -110,6 +183,7 @@ def execute_ig_order(
     account: str,
     *,
     ig_client_factory: Optional[Callable[..., Any]] = None,
+    trace: Optional[OrderTrace] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Thực hiện 1 đơn Instagram bằng cookie đã lưu của `account`, sau đó báo PR.SOCIAL (/check, /cancel hoặc /ignore).
@@ -127,13 +201,17 @@ def execute_ig_order(
     if not action:
         url_low = (order.get("url") or "").lower()
         action = "like" if any(seg in url_low for seg in ("/p/", "/reel/", "/reels/", "/tv/")) else "follow"
+    if trace is not None:
+        trace.set_order(order_id, action)
 
+    ig_started = time.time()
     try:
         res = _run_instagram_action(ig_client, action, order["url"])
+        _record_ig_diagnostic(trace, ig_client, res, ig_started)
 
         if res.get("ok"):
             inbox.update_instagram_session(user_id, acc_rec, getattr(ig_client, "cookie", ""), "ok")
-            report = _report_instagram_order(client, inbox, user_id, account, order_id, "check", expires)
+            report = _report_instagram_order(client, inbox, user_id, account, order_id, "check", expires, trace=trace)
             if report.get("ok") and report["reward"] is None:
                 report["reward"] = order.get("reward")
             return report
@@ -145,6 +223,8 @@ def execute_ig_order(
             outcome = "auth_expired"
         elif res.get("rate_limited"):
             outcome = "rate_limited"
+        elif res.get("field_exception"):
+            outcome = "field_exception"
         else:
             outcome = "ignored"
         if outcome in {"auth_expired", "rate_limited"} and not inbox.update_instagram_session(
@@ -152,7 +232,7 @@ def execute_ig_order(
         ):
             outcome = "ignored"
         operation = "cancel" if outcome == "broken" else "ignore"
-        release = _report_instagram_order(client, inbox, user_id, account, order_id, operation, expires)
+        release = _report_instagram_order(client, inbox, user_id, account, order_id, operation, expires, trace=trace)
         return {"ok": False, "outcome": outcome, "action": action, "error": err_msg, "release": release}
     finally:
         if hasattr(ig_client, "close"):
@@ -396,6 +476,7 @@ class _WorkerSession:
             "deferred": 0,
             "reward": 0.0,
             "paused": {},
+            "retry_at": {},
             "current_account": "",
             "last_event": "Đang khởi động...",
             "last_error": "",
@@ -433,7 +514,8 @@ class InstagramWorkerManager:
             return "Auto IG đang tắt. Gửi /ig_run [số_đơn] để bắt đầu."
         with worker.lock:
             st = dict(worker.stats)
-            paused_cnt = len(st["paused"])
+            pending_retries = {name: until for name, until in st["retry_at"].items() if until > time.time()}
+            paused_cnt = len(set(st["paused"]) | pending_retries.keys())
             elapsed = format_duration(time.time() - worker.started_at)
             limit_txt = f"/{worker.max_orders}" if worker.max_orders > 0 else ""
             rem = int(st.get("cooldown_until", 0.0) - time.time())
@@ -451,6 +533,10 @@ class InstagramWorkerManager:
             ]
             if st.get("last_error"):
                 lines.append(f"• Lỗi gần nhất: {st['last_error']}")
+                lines.append("• Chi tiết từng đơn lỗi: /ig_error_log")
+            if pending_retries:
+                account = min(pending_retries, key=pending_retries.get)
+                lines.append(f"• Thử lại @{account} sau {format_duration(pending_retries[account] - time.time())}.")
             return "\n".join(lines)
 
     def start(
@@ -578,6 +664,7 @@ class InstagramWorkerManager:
         services_delay: Dict[str, int] = {}
         services_ts = 0.0
         stop_reason = "Đã dừng theo yêu cầu."
+        session_id = session_tag(worker.user_id, worker.started_at)
 
         try:
             with inbox.condition:
@@ -592,9 +679,6 @@ class InstagramWorkerManager:
                 if u in accounts_map and accounts_map[u].get("cookie") and accounts_map[u].get("status") != "auth_expired"
             ])
 
-            if initial_names:
-                self._sync_initial_limits(worker_client, initial_names, action_cooldowns)
-
             while not worker.stop_event.is_set():
                 if worker.max_orders > 0 and worker.stats["completed"] + worker.stats["deferred"] >= worker.max_orders:
                     stop_reason = f"Đã thao tác Instagram cho {worker.max_orders} đơn. Các báo cáo lỗi tạm thời sẽ được gửi lại."
@@ -606,10 +690,20 @@ class InstagramWorkerManager:
 
                 if webkey is not None:
                     denial = webkey.denial()
+                    if denial == WEBKEY_UNAVAILABLE:
+                        wait = max(1, webkey.next_check - time.monotonic())
+                        with worker.lock:
+                            worker.stats["cooldown_until"] = time.time() + wait
+                            worker.stats["cooldown_reason"] = "Chờ xác thực lại WebKey"
+                        worker.stop_event.wait(wait)
+                        continue
                     if denial is not None:
                         stop_reason = denial
                         break
 
+                if initial_names:
+                    self._sync_initial_limits(worker_client, initial_names, action_cooldowns)
+                    initial_names = []
                 now = time.time()
                 with inbox.condition:
                     state = inbox.instagram_queue(worker.user_id)
@@ -695,12 +789,23 @@ class InstagramWorkerManager:
                     worker.stats["cooldown_reason"] = ""
                     worker.stats["last_event"] = f"Đang lấy đơn {action} cho @{account}"
 
+                trace = OrderTrace(
+                    worker.user_id, account, session=session_id, mode="auto",
+                    proxy=(accounts_map.get(account) or {}).get("proxy", ""),
+                    api_token=getattr(worker_client, "api_token", ""),
+                )
+                trace.set_order(None, action)
                 try:
                     order, res = take_and_execute_ig_order(
                         worker_client, inbox, worker.user_id, account, service_id, action,
-                        ig_client_factory=ig_client_factory, automatic=True,
+                        ig_client_factory=ig_client_factory, automatic=True, trace=trace,
                     )
                 except PRSocialAPIError as err:
+                    trace.set_order(None, action)
+                    if "pickup" not in trace.stages:
+                        trace.stage("pickup", ok=False, status=err.status_code, code=err.code,
+                                    detail=err.data.get("detail") or err.data.get("error") or str(err))
+                    emit_order_failure(trace, notify=notify)
                     retry = int(err.retry_after or 60)
                     if err.code in {"api_token_invalid", "platform_not_allowed"}:
                         stop_reason = f"Dừng Auto IG: {err.code}."
@@ -758,8 +863,13 @@ class InstagramWorkerManager:
                     continue
                 if not res:
                     paused_accounts[account] = "Thiếu cookie"
+                    trace.stage("ig_context", ok=False, code="missing_cookie", detail="Không có cookie Instagram cho tài khoản này.")
+                    emit_order_failure(trace, notify=notify)
                     continue
+                if not res.get("ok"):
+                    emit_order_failure(trace, notify=notify)
 
+                warning = None
                 with worker.lock:
                     if res.get("ok"):
                         worker.stats["completed"] += 1
@@ -785,20 +895,29 @@ class InstagramWorkerManager:
                         worker.stats["last_error"] = f"#{order['id']} ({action}) @{account}: {detail}"
                     else:
                         worker.stats["failed"] += 1
-                        consec_fails[account] = consec_fails.get(account, 0) + 1
-                        detail = str(res.get("error") or res["outcome"]).strip()[:70]
+                        detail = str(res.get("error") or res["outcome"]).strip()[:160]
                         worker.stats["last_event"] = f"Lỗi @{account}: {detail[:55]}"
                         worker.stats["last_error"] = f"#{order['id']} ({action}) @{account}: {detail}"
-                        if res["outcome"] == "auth_expired":
-                            notify(f"⚠️ @{account}: {res.get('error')} -> Đã tạm dừng tài khoản này.")
+                        if res["outcome"] == "field_exception":
+                            action_cooldowns[(account, action)] = time.time() + 60
+                            worker.stats["last_error"] += f" · Chờ 60s trước khi nhận đơn {action} khác."
+                        elif res["outcome"] == "auth_expired":
+                            warning = f"⚠️ {worker.stats['last_error']} → Tạm dừng tài khoản này."
                         elif res["outcome"] == "rate_limited":
                             account_cooldowns[account] = time.time() + 900
-                        elif consec_fails[account] >= max_consec_fail:
-                            paused_accounts[account] = f"Lỗi liên tiếp {max_consec_fail} lần"
-                            notify(f"⚠️ @{account} lỗi {max_consec_fail} lần liên tiếp -> Tạm dừng tài khoản này.")
+                        else:
+                            consec_fails[account] = consec_fails.get(account, 0) + 1
+                            if consec_fails[account] >= max_consec_fail:
+                                until = time.time() + 900
+                                account_cooldowns[account] = until
+                                worker.stats["retry_at"][account] = until
+                                warning = (f"⚠️ {worker.stats['last_error']} · @{account} nghỉ 15 phút sau "
+                                           f"{consec_fails[account]} lỗi. Phiên vẫn chạy và sẽ tự thử đơn mới.")
 
                     completed_now = worker.stats["completed"]
 
+                if warning:
+                    notify(warning)
                 counted = res.get("ok") or res["outcome"] == "report_pending"
                 with inbox.condition:
                     cur_state = inbox.instagram_queue(worker.user_id)

@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 import urllib.parse
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,7 @@ from ig_worker import InstagramWorkerManager, onboard_instagram_account, take_an
 from multiuser import UpdateQueue
 from prsocial import PRSocialAPIError, PRSocialClient
 from telegram_bot import process_users, reply_to, user_menu
+from webkey import UNAVAILABLE
 
 
 def private_update(update_id, user_id, text):
@@ -298,6 +300,172 @@ class MixedModeAndProxyTest(unittest.TestCase):
                         ]
                         self.assertEqual(pickups[uid], expected)
                         self.assertEqual(delays[uid], [delay] * (total - 1))
+            finally:
+                manager.stop_all()
+                inbox.close()
+
+    def test_follow_field_exception_only_cools_the_failed_action_in_its_own_run(self):
+        manager = InstagramWorkerManager()
+        overlap = Barrier(2, timeout=4)
+        clients, sessions, finished = {}, {}, {}
+
+        def follow_response(uid):
+            overlap.wait()
+            payload = ({"errors": [{"message": "A server error field_exception occurred."}]} if uid == 42 else
+                       {"data": {"xdt_create_friendship": {"friendship_status": {"following": True}}}})
+            return Mock(status_code=200, text=json.dumps(payload), cookies={}, headers={})
+
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                with patch("ig_worker._WorkerSession.wait_between_orders"):
+                    for uid in (42, 43):
+                        name = f"ig_{uid}"
+                        cookie = f"sessionid=fixture_{uid}; ds_user_id={uid}"
+                        inbox.save_instagram_accounts(uid, [{"username": name, "cookie": cookie}])
+                        state = inbox.instagram_queue(uid)
+                        state.update(accounts=[name], mode="mixed", next_action="follow")
+                        inbox.save_instagram_queue(uid, state)
+                        client = clients[uid] = Mock(spec=PRSocialClient)
+                        client.get_instagram_limits.return_value = {"accounts": []}
+                        client.get_services.return_value = {"services": [
+                            {"platform": "instagram", "action": act, "service_id": sid, "available": 2}
+                            for sid, act in [(1, "follow"), (2, "like")]
+                        ]}
+                        client.get_order.side_effect = [
+                            {"response": {"id": 1, "url": "https://www.instagram.com/target/"}},
+                            {"response": {"id": 2, "url": "https://www.instagram.com/p/fixture/"}},
+                        ]
+                        client.check_order.return_value = {"ok": True}
+                        client.ignore_order.return_value = {"ok": True}
+                        ig = InstagramWebClient(cookie=cookie)
+                        ig.close()
+                        sessions[uid] = ig.session = Mock()
+                        ig.session.get.return_value = Mock(status_code=200, cookies={}, headers={}, text=(
+                            '["DTSGInitialData",[],{"token":"fixture"}]"profile_id":"123"'
+                        ))
+                        ig.session.post.side_effect = lambda *a, uid=uid, **kw: follow_response(uid)
+                        ig.like_post = Mock(return_value={"ok": True})
+                        finished[uid] = Event()
+                        def notify(text, uid=uid):
+                            if "Kết thúc Auto IG" in text:
+                                finished[uid].set()
+                        manager.start(uid, client, None, inbox, notify, max_orders=1, max_consec_fail=1,
+                                      ig_client_factory=lambda ig=ig, **kw: ig)
+                    for event in finished.values():
+                        self.assertTrue(event.wait(6))
+                clients[42].ignore_order.assert_called_once_with(1, "ig_42")
+                clients[42].check_order.assert_called_once_with(2, "ig_42")
+                self.assertEqual([c.args for c in clients[42].get_order.call_args_list], [(1, "ig_42"), (2, "ig_42")])
+                clients[43].check_order.assert_called_once_with(1, "ig_43")
+                clients[43].ignore_order.assert_not_called()
+                for uid in clients:
+                    self.assertEqual(sessions[uid].post.call_count, 1)
+                    self.assertEqual(inbox.get_instagram_account(uid, f"ig_{uid}")["status"], "ok")
+            finally:
+                manager.stop_all()
+                inbox.close()
+
+    def test_late_second_run_both_hit_repeated_errors_and_resume_after_cooldown(self):
+        manager = InstagramWorkerManager()
+        accounts = {42: ["first_a", "first_b"], 43: ["second"]}
+        ready_for_second, recover = Event(), Event()
+        waiting = {uid: Event() for uid in accounts}
+        finished = {uid: Event() for uid in accounts}
+        start_overlap = Barrier(3, timeout=5)
+        clients, actions = {}, {uid: [] for uid in accounts}
+        clock = Mock(wraps=time)
+        clock.time.return_value = time.time()
+
+        def execute(uid, name):
+            actions[uid].append(name)
+            if uid == 42 and len(actions[uid]) <= 2:
+                return {"ok": True}
+            if len(actions[uid]) == (3 if uid == 42 else 1):
+                ready_for_second.set()
+                start_overlap.wait()
+            if recover.is_set():
+                return {"ok": True}
+            return {"ok": False, "error": "Phản hồi Follow IG không phải JSON hợp lệ."}
+
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                with patch("ig_worker.time", clock), patch("ig_worker._WorkerSession.wait_between_orders"):
+                    for uid, names in accounts.items():
+                        if uid == 43:
+                            self.assertTrue(ready_for_second.wait(5))
+                            self.assertEqual(actions[42][:2], accounts[42])
+                        pr = clients[uid] = Mock(spec=PRSocialClient)
+                        pr.get_instagram_limits.return_value = {}
+                        pr.get_services.return_value = {"services": [
+                            {"platform": "instagram", "action": "follow", "service_id": 1, "available": 20}
+                        ]}
+                        def take(sid, name, uid=uid):
+                            return {"response": {"id": len(actions[uid]) + 1, "url": "https://www.instagram.com/target/"}}
+                        pr.get_order.side_effect = take
+                        pr.check_order.return_value = pr.ignore_order.return_value = {"ok": True}
+                        inbox.save_instagram_accounts(uid, [{"username": n, "cookie": f"sessionid={n}"} for n in names])
+                        def factory(cookie, proxy, uid=uid):
+                            ig = Mock(spec=InstagramWebClient)
+                            ig.cookie = cookie
+                            ig.execute_action.side_effect = lambda *_: execute(uid, cookie.split("=")[1])
+                            return ig
+                        def notify(text, uid=uid):
+                            if "Kết thúc Auto IG" in text:
+                                finished[uid].set()
+                        manager.start(uid, pr, None, inbox, notify, max_orders=3 if uid == 42 else 1,
+                                      ig_client_factory=factory)
+                        def wait_for_clock(seconds, uid=uid):
+                            waiting[uid].set()
+                            return recover.wait(5)
+                        manager._workers[uid].stop_event.wait = wait_for_clock
+                    start_overlap.wait()
+                    for uid in accounts:
+                        self.assertTrue(waiting[uid].wait(5))
+                        self.assertTrue(manager.is_running(uid))
+                        self.assertIn("Thử lại @", manager.status_text(uid))
+                        self.assertEqual(clients[uid].ignore_order.call_count, 3 * len(accounts[uid]))
+                    clock.time.return_value += 901
+                    recover.set()
+                    for uid in accounts:
+                        self.assertTrue(finished[uid].wait(5))
+                        self.assertEqual(clients[uid].check_order.call_count, 3 if uid == 42 else 1)
+            finally:
+                recover.set()
+                manager.stop_all()
+                inbox.close()
+
+    def test_transient_webkey_failure_holds_work_until_verified(self):
+        manager = InstagramWorkerManager()
+        denied = Event()
+        finished = Event()
+        gate = Mock()
+        gate.next_check = 0
+        def denial():
+            if denied.is_set():
+                return None
+            denied.set()
+            return UNAVAILABLE
+        gate.denial.side_effect = denial
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [{"username": "ig", "cookie": "sessionid=fixture"}])
+                pr = Mock(spec=PRSocialClient)
+                pr.get_services.return_value = {"services": [
+                    {"platform": "instagram", "action": "like", "service_id": 1, "available": 1}
+                ]}
+                pr.get_order.return_value = {"response": {"id": 1, "url": "https://www.instagram.com/p/test/"}}
+                pr.check_order.return_value = {"ok": True}
+                ig = Mock(cookie="sessionid=fixture")
+                ig.execute_action.return_value = {"ok": True}
+                manager.start(42, pr, gate, inbox, lambda _: finished.set(), max_orders=1, ig_client_factory=lambda **_: ig)
+                self.assertTrue(denied.wait(3))
+                pr.get_order.assert_not_called()
+                self.assertTrue(finished.wait(4))
+                self.assertEqual(gate.denial.call_count, 2)
+                pr.check_order.assert_called_once_with(1, "ig")
             finally:
                 manager.stop_all()
                 inbox.close()

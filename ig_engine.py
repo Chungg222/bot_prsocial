@@ -319,7 +319,20 @@ class InstagramWebClient:
         self._session_tokens_ts: float = 0.0
         self._uid_cache: Dict[str, str] = {}
         self._ig_www_claim: str = "0"
+        self.diagnostic: Dict[str, Any] = {
+            "stage": "", "http_status": None, "error_code": "",
+            "actor_id": self.get_logged_in_uid(), "identity": "unknown", "target": "",
+        }
         self.session = self._create_session()
+
+    def _diag(self, stage: str, *, status: Optional[int] = None, code: str = "", target: str = "") -> None:
+        self.diagnostic["stage"] = stage
+        if status is not None:
+            self.diagnostic["http_status"] = status
+        if code:
+            self.diagnostic["error_code"] = code
+        if target:
+            self.diagnostic["target"] = target
 
     def _create_session(self) -> Any:
         sess = http_lib.Session(impersonate="chrome") if USING_CURL_CFFI else http_lib.Session()
@@ -574,6 +587,7 @@ class InstagramWebClient:
                 ctx["target_user_id"] = fast_uid
                 return ctx
 
+        self._diag("ig_context", target=username)
         try:
             resp = self.session.get(
                 profile_url,
@@ -583,16 +597,22 @@ class InstagramWebClient:
             )
             self._absorb_response_cookies(resp)
         except Exception as exc:
-            return {"ok": False, "error": f"Lỗi kết nối Instagram: {exc}"}
+            self._diag("ig_context", code=type(exc).__name__)
+            return {"ok": False, "error": f"Lỗi kết nối Instagram ({type(exc).__name__})."}
 
+        self._diag("ig_context", status=resp.status_code)
         if resp.status_code == 404:
+            self._diag("ig_context", code="not_found")
             return {"ok": False, "not_found": True, "error": f"Tài khoản IG @{username} không tồn tại (404)."}
         if resp.status_code == 429:
+            self._diag("ig_context", code="rate_limited")
             return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ (429)."}
         if self._needs_login(resp):
             self._session_tokens = {}
+            self._diag("ig_context", code="auth_expired")
             return {"ok": False, "auth_expired": True, "error": f"Cookie Instagram bị từ chối (HTTP {resp.status_code})."}
         if resp.status_code != 200:
+            self._diag("ig_context", code=f"http_{resp.status_code}")
             return {"ok": False, "error": f"Instagram trả HTTP {resp.status_code} khi mở @{username}."}
 
         html_txt = resp.text or ""
@@ -615,13 +635,22 @@ class InstagramWebClient:
                 "the link you followed may be broken",
                 "trang này hiện không khả dụng",
             )):
+                self._diag("ig_context", code="target_unavailable")
                 return {"ok": False, "not_found": True, "error": f"Tài khoản IG @{username} không tồn tại hoặc đã bị khóa."}
+            self._diag("ig_context", code="missing_target_id")
             return {"ok": False, "error": f"Không lấy được user_id của @{username}."}
         self._uid_cache[username.lower()] = target_user_id
 
         tokens = self._graphql_tokens(html_txt)
         if not tokens["fb_dtsg"]:
+            self._diag("ig_context", code="missing_fb_dtsg")
             return {"ok": False, "error": "Trang Instagram không cung cấp token phiên để Follow. Kiểm tra lại cookie và kết nối."}
+
+        cookie_uid = self.get_logged_in_uid()
+        self.diagnostic["actor_id"] = tokens["actor_id"] or cookie_uid
+        if cookie_uid and tokens["actor_id"] and tokens["actor_id"] != "0":
+            self.diagnostic["identity"] = "khớp" if cookie_uid == tokens["actor_id"] else "không khớp"
+        self._diag("ig_context", status=200, code="ok")
 
         base_tokens = dict(tokens, ok=True, lsd=tokens["lsd"] or "gqT7CsO0GQv0OewJfbPtgv")
         self._session_tokens = dict(base_tokens)
@@ -655,22 +684,28 @@ class InstagramWebClient:
             headers["x-csrftoken"] = ctx["csrftoken"]
             headers["x-fb-lsd"] = ctx["lsd"]
 
+            self._diag("ig_action", target=clean_user)
             try:
                 resp = self.session.post(f"{IG_BASE}/api/graphql", headers=headers, data=form_data, timeout=self.timeout)
                 self._absorb_response_cookies(resp)
             except Exception as exc:
-                return {"ok": False, "error": f"Lỗi gửi Follow IG: {exc}"}
+                self._diag("ig_action", code=type(exc).__name__)
+                return {"ok": False, "error": f"Lỗi gửi Follow IG ({type(exc).__name__})."}
 
+            self._diag("ig_action", status=resp.status_code)
             if resp.status_code == 429:
+                self._diag("ig_action", code="rate_limited")
                 return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ Follow (429)."}
-            if resp.status_code in (400, 401, 403) and used_cache and attempt == 0:
-                self._session_tokens = {}
-                continue
             if self._needs_login(resp):
                 self._session_tokens = {}
+                self._diag("ig_action", code="auth_expired")
                 return {"ok": False, "auth_expired": True, "error": "Instagram yêu cầu đăng nhập hoặc xác minh lại."}
+            if resp.status_code in (400, 403) and used_cache and attempt == 0:
+                self._session_tokens = {}
+                continue
             if resp.status_code != 200:
                 self._session_tokens = {}
+                self._diag("ig_action", code=f"http_{resp.status_code}")
                 return {
                     "ok": False,
                     "error": f"Instagram GraphQL trả HTTP {resp.status_code}",
@@ -682,25 +717,27 @@ class InstagramWebClient:
             try:
                 res_json = json.loads(raw_txt)
             except Exception:
+                self._diag("ig_action", code="invalid_json")
                 return {"ok": False, "error": "Phản hồi Follow IG không phải JSON hợp lệ."}
 
             if res_json.get("errors"):
-                err_msg = str(res_json["errors"][0].get("message") or "GraphQL error")
-                err_low = err_msg.lower()
+                failure = self._mutation_error("Follow", res_json["errors"])
+                err_low = failure["error"].lower()
+                if failure["auth_expired"] or failure["rate_limited"] or failure["field_exception"]:
+                    self._diag("ig_action", code=failure["error_code"])
+                    return failure
                 if used_cache and attempt == 0 and any(k in err_low for k in ("token", "csrf", "dtsg", "lsd", "stale")):
                     self._session_tokens = {}
                     continue
-                return {
-                    "ok": False,
-                    "auth_expired": any(k in err_low for k in ("login_required", "checkpoint", "not logged in")),
-                    "rate_limited": any(k in err_low for k in ("feedback_required", "rate limit", "try again later", "please wait")),
-                    "error": f"Instagram từ chối Follow: {err_msg}",
-                }
+                self._diag("ig_action", code=failure["error_code"])
+                return failure
 
             node = (res_json.get("data") or {}).get("xdt_create_friendship") or {}
             fst = node.get("friendship_status") or {}
             if fst.get("following") or fst.get("outgoing_request"):
+                self._diag("ig_action", code="ok")
                 return {"ok": True, "action": "follow", "target": node.get("username") or clean_user}
+            self._diag("ig_action", code="not_confirmed")
             return {"ok": False, "error": "Instagram không xác nhận trạng thái following=true."}
 
         return {"ok": False, "error": f"Không thể Follow @{clean_user}."}
@@ -729,13 +766,43 @@ class InstagramWebClient:
         return {}
 
     @staticmethod
+    def _mutation_error(action: str, errors: Any) -> Dict[str, Any]:
+        entries = errors if isinstance(errors, list) else [errors]
+        messages = [str(entry.get("message") or "") if isinstance(entry, dict) else str(entry)
+                    for entry in entries]
+        detail = "; ".join(filter(None, messages)) or "GraphQL error"
+        low = detail.lower()
+        first = entries[0] if entries else {}
+        code = str(first.get("code") or "") if isinstance(first, dict) else ""
+        if not code:
+            if "field_exception" in low:
+                code = "field_exception"
+            elif any(k in low for k in ("login_required", "checkpoint", "not logged in")):
+                code = "login_required"
+            elif any(k in low for k in ("feedback_required", "rate limit", "try again later", "please wait")):
+                code = "rate_limited"
+            else:
+                code = "graphql_error"
+        return {
+            "ok": False,
+            "error_code": code,
+            "auth_expired": any(k in low for k in ("login_required", "checkpoint", "not logged in")),
+            "rate_limited": any(k in low for k in ("feedback_required", "rate limit", "try again later", "please wait")),
+            "field_exception": "field_exception" in low,
+            "error": f"Instagram từ chối {action}: {detail[:160]}",
+        }
+
+    @staticmethod
     def _like_http_error(response: Any, step: str) -> Optional[Dict[str, Any]]:
         if InstagramWebClient._needs_login(response):
-            return {"ok": False, "auth_expired": True, "error": "Cookie Instagram bị từ chối hoặc cần xác minh đăng nhập."}
+            return {"ok": False, "error_code": "auth_expired",
+                    "error": "Cookie Instagram bị từ chối hoặc cần xác minh đăng nhập."}
         if response.status_code == 429:
-            return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ Like (429)."}
+            return {"ok": False, "error_code": "rate_limited",
+                    "error": "Instagram giới hạn tốc độ Like (429)."}
         if response.status_code != 200:
-            return {"ok": False, "error": f"Instagram trả HTTP {response.status_code} khi {step}."}
+            return {"ok": False, "error_code": f"http_{response.status_code}",
+                    "error": f"Instagram trả HTTP {response.status_code} khi {step}."}
         return None
 
     def like_post(self, post_url: str) -> Dict[str, Any]:
@@ -756,14 +823,19 @@ class InstagramWebClient:
         media_id = shortcode_to_media_id(shortcode)
         url = f"{IG_BASE}/p/{shortcode}/"
 
+        self._diag("ig_context", target=shortcode)
         try:
             page = self.session.get(url, headers=self._base_headers(), timeout=self.timeout, allow_redirects=True)
             self._absorb_response_cookies(page)
         except Exception as exc:
+            self._diag("ig_context", code=type(exc).__name__)
             return {"ok": False, "error": f"Lỗi kết nối khi mở bài Instagram ({type(exc).__name__})."}
+        self._diag("ig_context", status=page.status_code)
         if page.status_code == 404:
+            self._diag("ig_context", code="not_found")
             return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
         if error := self._like_http_error(page, "mở bài viết"):
+            self._diag("ig_context", code=error.get("error_code"))
             return error
 
         html = page.text or ""
@@ -781,8 +853,14 @@ class InstagramWebClient:
             return {"ok": False, "error": f"Không tìm thấy dữ liệu Like cho đúng bài Instagram ({shortcode})."}
 
         ctx = self._graphql_tokens(html)
+        cookie_uid = self.get_logged_in_uid()
+        self.diagnostic["actor_id"] = ctx["actor_id"] or cookie_uid
+        if cookie_uid and ctx["actor_id"] and ctx["actor_id"] != "0":
+            self.diagnostic["identity"] = "khớp" if cookie_uid == ctx["actor_id"] else "không khớp"
         if not all(ctx[k] for k in ("fb_dtsg", "lsd", "csrftoken", "nonce")) or ctx["actor_id"] == "0":
+            self._diag("ig_context", code="missing_session_tokens")
             return {"ok": False, "error": "Không lấy được thông tin phiên Instagram để gửi Like. Kiểm tra lại cookie."}
+        self._diag("ig_context", status=200, code="ok")
 
         form = self._graphql_form(
             ctx, IG_LIKE_MUTATION, IG_LIKE_DOC_ID, "comet.igweb.PolarisDesktopPostRoute",
@@ -805,38 +883,40 @@ class InstagramWebClient:
             "x-fb-friendly-name": IG_LIKE_MUTATION,
             "x-fb-lsd": ctx["lsd"],
         })
+        self._diag("ig_action", target=shortcode)
         try:
             response = self.session.post(
                 f"{IG_BASE}/api/graphql", headers=headers, data=form, timeout=self.timeout, allow_redirects=False,
             )
             self._absorb_response_cookies(response)
         except Exception as exc:
+            self._diag("ig_action", code=type(exc).__name__)
             return {"ok": False, "error": f"Lỗi kết nối khi gửi Like Instagram ({type(exc).__name__})."}
+        self._diag("ig_action", status=response.status_code)
         if error := self._like_http_error(response, "gửi Like qua GraphQL"):
+            self._diag("ig_action", code=error.get("error_code"))
             return error
         try:
             result = json.loads((response.text or "").lstrip().removeprefix("for (;;);"))
         except ValueError:
+            self._diag("ig_action", code="invalid_json")
             return {"ok": False, "error": "Phản hồi Like Instagram không phải JSON hợp lệ."}
         if not isinstance(result, dict):
+            self._diag("ig_action", code="invalid_payload")
             return {"ok": False, "error": "Phản hồi Like Instagram không đúng định dạng."}
 
         errors = result.get("errors")
         if errors:
-            first = errors[0] if isinstance(errors, list) else errors
-            detail = str(first.get("message") or "") if isinstance(first, dict) else str(first)
-            low = detail.lower()
-            return {
-                "ok": False,
-                "auth_expired": any(marker in low for marker in ("login_required", "checkpoint", "not logged in")),
-                "rate_limited": any(marker in low for marker in ("feedback_required", "rate limit", "try again later", "please wait")),
-                "error": f"Instagram từ chối Like GraphQL: {detail[:160] or 'lỗi không rõ'}.",
-            }
+            failure = self._mutation_error("Like", errors)
+            self._diag("ig_action", code=failure["error_code"])
+            return failure
         data = result.get("data")
         mutation = data.get("xig_media_like") if isinstance(data, dict) else None
         liked = mutation.get("media") if isinstance(mutation, dict) else None
         if isinstance(liked, dict) and liked.get("has_liked") is True and str(liked.get("id", "")).split("_", 1)[0] == media_id:
+            self._diag("ig_action", code="ok")
             return dict(success, via="graphql")
+        self._diag("ig_action", code="not_confirmed")
         return {"ok": False, "error": f"Instagram chưa xác nhận đã Like đúng bài ({shortcode})."}
 
     def execute_action(self, action: str, target_url: str, fallback_target: str = "") -> Dict[str, Any]:

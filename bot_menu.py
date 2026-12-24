@@ -14,6 +14,7 @@ MENU_COMMANDS = {
     "menu:ig_run": "/ig_run",
     "menu:ig_stop": "/ig_stop",
     "menu:ig_auto_status": "/ig_auto_status",
+    "menu:ig_error_log": "/ig_error_log",
     "menu:ig_verify_all": "/ig_verify all",
     "menu:next": "/ig_next",
     "menu:skip_account": "/ig_skip_account",
@@ -29,6 +30,7 @@ MENU_PAGES = {
     "menu:instagram",
     "menu:ig_run_pick",
     "menu:ig_auto_status",
+    "menu:ig_error_log",
     "menu:settings",
     "menu:import",
     "menu:proxy",
@@ -136,7 +138,8 @@ def ig_status_keyboard(ig_running):
         if ig_running
         else [[button("🚀 Bật Auto IG", "menu:ig_run_pick"), button("▶️ Chạy 1 đơn", "menu:next")]]
     )
-    rows.append([button("💎 Đội hình IG", "menu:ig_list:1"), button("🏠 Menu chính", "menu:home")])
+    rows.append([button("📋 Log đơn lỗi", "menu:ig_error_log"), button("💎 Đội hình IG", "menu:ig_list:1")])
+    rows.append([button("🏠 Menu chính", "menu:home")])
     return rows
 
 
