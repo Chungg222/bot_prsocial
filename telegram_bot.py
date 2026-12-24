@@ -32,7 +32,10 @@ from ig_engine import (
     parse_ig_account_lines,
     parse_proxy_lines,
 )
-from ig_worker import InstagramWorkerManager, execute_ig_order, onboard_instagram_account, ready_instagram_accounts
+from ig_worker import (
+    InstagramWorkerManager, onboard_instagram_account, ready_instagram_accounts,
+    settle_instagram_report, take_and_execute_ig_order,
+)
 from multiuser import IG_CREDENTIAL_WARNING, UpdateQueue, has_instagram_cookie, instagram_names, load_users
 from prsocial import PRSocialAPIError, PRSocialClient, load_config
 from webkey import WebKeyGate, verify_endpoint
@@ -392,27 +395,33 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
             if not rec or not rec.get("cookie"):
                 lines.append(f"• @{uname}: ▫️ Chưa có cookie")
                 continue
-            ig_cli = (ig_client_factory(cookie=rec["cookie"], proxy=rec.get("proxy", ""))
-                      if ig_client_factory else InstagramWebClient(cookie=rec["cookie"], proxy=rec.get("proxy", "")))
-            try:
-                res = ig_cli.verify_auth()
-                if ig_cli.cookie and ig_cli.cookie != rec["cookie"]:
-                    inbox.update_instagram_account_cookie(user_id, uname, ig_cli.cookie)
-            finally:
-                if hasattr(ig_cli, "close"):
-                    ig_cli.close()
-            if res.get("ok"):
-                ok_cnt += 1
-                inbox.set_instagram_account_status(user_id, uname, "ok", "")
-                lines.append(f"• @{uname}: 🟢 {res.get('detail')}")
-            elif res.get("auth_expired"):
-                inbox.set_instagram_account_status(user_id, uname, "auth_expired", res.get("detail", ""))
-                lines.append(f"• @{uname}: ❌ {res.get('detail')}")
-            elif res.get("rate_limited"):
-                inbox.set_instagram_account_status(user_id, uname, "rate_limited", res.get("detail", ""))
-                lines.append(f"• @{uname}: ⚠️ {res.get('detail')}")
-            else:
-                lines.append(f"• @{uname}: ⚠️ {res.get('detail')}")
+            with inbox.instagram_job(user_id, uname) as claimed:
+                if not claimed:
+                    lines.append(f"• @{uname}: ⏳ Đang xử lý đơn. Thử kiểm tra cookie lại sau.")
+                    continue
+                rec = inbox.get_instagram_account(user_id, uname)
+                if not rec or not rec.get("cookie"):
+                    lines.append(f"• @{uname}: ▫️ Chưa có cookie")
+                    continue
+                factory = ig_client_factory or InstagramWebClient
+                ig_cli = factory(cookie=rec["cookie"], proxy=rec["proxy"])
+                try:
+                    res = ig_cli.verify_auth()
+                    detail = res.get("detail") or ""
+                    if res.get("ok"):
+                        ok_cnt += 1
+                        inbox.update_instagram_session(user_id, rec, ig_cli.cookie, "ok")
+                        lines.append(f"• @{uname}: 🟢 {detail}")
+                    elif res.get("auth_expired"):
+                        inbox.update_instagram_session(user_id, rec, "", "auth_expired", detail)
+                        lines.append(f"• @{uname}: ❌ {detail}")
+                    else:
+                        if res.get("rate_limited"):
+                            inbox.update_instagram_session(user_id, rec, "", "rate_limited", detail)
+                        lines.append(f"• @{uname}: ⚠️ {detail}")
+                finally:
+                    if hasattr(ig_cli, "close"):
+                        ig_cli.close()
         lines.append(f"\nTổng kết: {ok_cnt}/{len(targets)} cookie hợp lệ.")
         return "\n".join(lines)
 
@@ -545,8 +554,11 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
         return "Hàng chờ trống. Gửi `username|cookie|proxy` hoặc file .txt."
     if worker_manager and worker_manager.is_running(user_id):
         return "Auto IG đang chạy. Bấm Dừng Auto IG trước khi nhận đơn thủ công."
-    ready = ready_instagram_accounts(inbox, user_id, accounts)
+    pending = inbox.pending_instagram_reports(user_id)
+    ready = [name for name in ready_instagram_accounts(inbox, user_id, accounts) if name not in pending]
     if not ready:
+        if pending:
+            return "Đang chờ gửi lại kết quả cho đơn trước. Bot sẽ tự gửi lại; chưa nhận thêm đơn cho tài khoản đang chờ."
         return "Chưa có tài khoản sẵn sàng trên PR.SOCIAL. Xem Đội hình IG để biết trạng thái."
     account = ready[0]
     if command == "/ig_skip_account":
@@ -567,18 +579,18 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
     if action not in available:
         return "Hiện chưa có đơn Instagram cho lựa chọn này."
     try:
-        order = client.get_order(available[action], account)["response"]
+        order, auto_res = take_and_execute_ig_order(
+            client, inbox, user_id, account, available[action], action, ig_client_factory=ig_client_factory,
+        )
     except PRSocialAPIError as err:
         if err.code not in {"account_not_linked", "account_not_confirmed"}:
             raise
         inbox.set_instagram_onboarding(user_id, account, "pending", "Đang kiểm tra lại trên PR.SOCIAL.", 0)
         return f"@{account} cần kiểm tra lại liên kết hoặc xác minh. Xem Đội hình IG."
+    if order is None:
+        return f"@{account} đang được xử lý hoặc chờ báo kết quả. Vui lòng thử lại sau."
     order_action = order.get("action") or action
 
-    auto_res = execute_ig_order(
-        client, inbox, user_id, dict(order, action=order_action), account,
-        ig_client_factory=ig_client_factory,
-    )
     if auto_res is not None:
         state["assignment"] = None
         state["next_action"] = "follow" if action == "like" else "like"
@@ -597,11 +609,15 @@ def instagram_command(client, command, args, message, inbox, user_id, get_file,
             reward = auto_res.get("reward")
             return (f"✅ Đã tự động {act_label} & xác nhận đơn #{order['id']} bằng @{account}!"
                     + (f" Thưởng ${reward}." if reward is not None else ""))
+        if auto_res["outcome"] in {"report_pending", "report_failed"}:
+            return f"Đã {act_label} đơn #{order['id']} bằng @{account}. {auto_res['error']}"
+        release = auto_res.get("release", {})
+        pr_note = "Đã báo kết quả về PR.SOCIAL." if release.get("ok") else str(release.get("error") or "")
         if auto_res["outcome"] == "broken":
-            return f"🔗 Đơn #{order['id']} (@{account}) bị lỗi link hỏng (404) -> Đã tự động báo /broken."
+            return f"🔗 Đơn #{order['id']} (@{account}) bị lỗi link hỏng (404). {pr_note}"
         if auto_res["outcome"] == "auth_expired":
-            return f"⚠️ @{account}: {auto_res['error']} -> Đã trả đơn #{order['id']} và đánh dấu cookie hết hạn."
-        return f"⏭ Không thực hiện được đơn #{order['id']} (@{account}): {auto_res['error']} -> Đã trả đơn."
+            return f"⚠️ @{account}: {auto_res['error']} (đơn #{order['id']}). {pr_note}"
+        return f"⏭ Không thực hiện được đơn #{order['id']} (@{account}): {auto_res['error']} {pr_note}"
 
     reply = order_message(order, account)
     state["assignment"] = {"id": order["id"], "account": account, "expires": time.time() + 600,
@@ -1004,6 +1020,28 @@ def _make_notifier(token, user_id):
     return _notify
 
 
+def _resume_instagram_report(inbox, client, user_id, report):
+    account, order_id, operation, key_scope, expires = report
+    with inbox.instagram_job(user_id, account) as claimed:
+        if not claimed:
+            inbox.finish_instagram_report(user_id, account, order_id, int(time.time()) + 5)
+            return None
+        if not inbox.has_instagram_report(user_id, account, order_id):
+            return None
+        result = settle_instagram_report(client, inbox, user_id, *report)
+    outcome = result["outcome"]
+    if outcome == "report_pending":
+        return None
+    if outcome == "report_failed":
+        return f"⚠️ Đơn #{order_id} (@{account}): {result['error']}"
+    verdict = {
+        "on_check": "đã gửi lại thành công; PR.SOCIAL đang kiểm tra.",
+        "approved": "đã được PR.SOCIAL xác nhận.",
+        "released": "đã báo trả đơn về PR.SOCIAL.",
+    }
+    return f"✅ Đơn #{order_id} (@{account}) {verdict[outcome]}"
+
+
 def broadcast_to_users(session, token, recipients, text):
     sent = 0
     for user_id in sorted(recipients):
@@ -1069,6 +1107,18 @@ def process_users(inbox, token, users, self_service_url=None, admin_id=None, wor
         while (job := inbox.take(users)) is not None:
             update_id, user_id, message = job
             client, webkey = users.get(user_id, (None, None))
+            if update_id is None and "ig_report" in message:
+                report = message["ig_report"]
+                try:
+                    if client is not None:
+                        reply = _resume_instagram_report(inbox, client, user_id, report)
+                        send_reply(session, token, {"chat": {"id": user_id}}, reply)
+                except Exception:
+                    inbox.finish_instagram_report(user_id, *report[:2], int(time.time()) + 10)
+                    print("Lỗi khi gửi lại kết quả đơn Instagram.", flush=True)
+                finally:
+                    inbox.finish(update_id, user_id)
+                continue
             if update_id is None:
                 account = message["ig_onboarding"]
                 try:
@@ -1140,7 +1190,11 @@ def process_users(inbox, token, users, self_service_url=None, admin_id=None, wor
                                            message_id=message.get("message_id"))
                     except TelegramError:
                         deleted = False
-                    reply = activate_user(inbox, users, user_id, message.pop("activation", None), self_service_url)
+                    credentials = message.pop("activation", None)
+                    if worker_manager and worker_manager.is_running(user_id):
+                        reply = "Hãy dừng Auto IG trước khi đổi thông tin kích hoạt."
+                    else:
+                        reply = activate_user(inbox, users, user_id, credentials, self_service_url)
                     if not deleted:
                         reply += " Bạn hãy xóa tin nhắn kích hoạt trong chat."
                 elif command != "/id" and inbox.is_blocked(user_id):

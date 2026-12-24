@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import threading
 import time
@@ -41,22 +42,74 @@ def _make_ig_client(
     return InstagramWebClient(cookie=cookie, proxy=proxy)
 
 
-def _sync_refreshed_cookie(inbox: Any, user_id: int, account: str, old_cookie: str, ig_client: Any) -> str:
-    new_cookie = getattr(ig_client, "cookie", "") or ""
-    if new_cookie and new_cookie != old_cookie:
-        inbox.update_instagram_account_cookie(user_id, account, new_cookie)
-        return new_cookie
-    return old_cookie
+def _report_scope(client):
+    token = getattr(client, "api_token", "")
+    return hashlib.sha256(token.encode()).hexdigest() if isinstance(token, str) and token else ""
 
 
-def _release_order_safely(client: Any, order_id: int, account: str, broken: bool = False) -> None:
+def settle_instagram_report(client, inbox, user_id, account, order_id, operation, key_scope, expires):
+    """Gửi lại kết quả PR.SOCIAL nếu cần, không lặp lại thao tác Instagram."""
+    now = int(time.time())
+    if key_scope != _report_scope(client):
+        inbox.finish_instagram_report(user_id, account, order_id)
+        return {"outcome": "report_failed", "error": "API key đã thay đổi từ lúc nhận đơn."}
+    if now >= expires:
+        inbox.finish_instagram_report(user_id, account, order_id)
+        return {"outcome": "report_failed", "error": "Đơn đã hết hạn trước khi PR.SOCIAL xác nhận kết quả."}
+
     try:
-        if broken:
-            client.cancel_order(order_id, account)
-        else:
-            client.ignore_order(order_id, account)
-    except PRSocialAPIError:
-        pass
+        method = {"check": client.check_order, "ignore": client.ignore_order, "cancel": client.cancel_order}[operation]
+        response = method(order_id, account)
+        if response.get("ok") is not True:
+            raise PRSocialAPIError("invalid_response")
+    except PRSocialAPIError as err:
+        retryable = (
+            err.status_code == 429 or err.status_code >= 500
+            or err.code in {"network_error", "invalid_response", "unexpected_payload", "service_unavailable", "flood"}
+        )
+        if retryable:
+            retry = max(2, int(err.retry_after or 10))
+            inbox.finish_instagram_report(user_id, account, order_id, min(expires, int(time.time()) + retry))
+            return {"outcome": "report_pending", "error": f"PR.SOCIAL chưa nhận báo cáo ({err.code}); sẽ thử lại."}
+        inbox.finish_instagram_report(user_id, account, order_id)
+        return {"outcome": "report_failed", "error": f"PR.SOCIAL từ chối kết quả đơn ({err.code})."}
+
+    inbox.finish_instagram_report(user_id, account, order_id)
+    if operation != "check":
+        return {"ok": True, "outcome": "released"}
+    return {"ok": True, "outcome": "on_check" if response.get("status") == "on_check" else "approved",
+            "reward": response.get("reward"), "check_res": response}
+
+
+def _report_instagram_order(client, inbox, user_id, account, order_id, operation, expires):
+    key_scope = _report_scope(client)
+    inbox.save_instagram_report(user_id, account, order_id, operation, key_scope, expires, min(expires, int(time.time()) + 120))
+    return settle_instagram_report(client, inbox, user_id, account, order_id, operation, key_scope, expires)
+
+
+def take_and_execute_ig_order(client, inbox, user_id, account, service_id, action, *, ig_client_factory=None, automatic=False):
+    with inbox.instagram_job(user_id, account) as claimed:
+        if not claimed or account in inbox.pending_instagram_reports(user_id):
+            return None, None
+        if automatic:
+            rec = inbox.get_instagram_account(user_id, account)
+            if not rec or rec["status"] == "auth_expired" or not ready_instagram_accounts(inbox, user_id, [account]):
+                return None, None
+        order = client.get_order(service_id, account)["response"]
+        result = execute_ig_order(
+            client, inbox, user_id, dict(order, action=order.get("action") or action), account,
+            ig_client_factory=ig_client_factory,
+        )
+        if automatic and result is None:
+            _report_instagram_order(client, inbox, user_id, account, order["id"], "ignore", int(time.time()) + 600)
+        return order, result
+
+
+def _run_instagram_action(ig_client, action, url):
+    try:
+        return ig_client.execute_action(action, url)
+    except Exception as err:
+        return {"ok": False, "error": f"Lỗi thực thi Instagram ({type(err).__name__})."}
 
 
 def execute_ig_order(
@@ -82,46 +135,38 @@ def execute_ig_order(
         ig_client = _make_ig_client(acc_rec["cookie"], acc_rec.get("proxy", ""), ig_client_factory)
 
     order_id = order["id"]
+    expires = int(time.time()) + 600
     action = (order.get("action") or "").strip().lower()
     if not action:
         url_low = (order.get("url") or "").lower()
         action = "like" if any(seg in url_low for seg in ("/p/", "/reel/", "/reels/", "/tv/")) else "follow"
 
     try:
-        old_cookie = acc_rec["cookie"]
-        res = ig_client.execute_action(action, order["url"])
-        _sync_refreshed_cookie(inbox, user_id, account, old_cookie, ig_client)
+        res = _run_instagram_action(ig_client, action, order["url"])
 
         if res.get("ok"):
-            check_res = client.check_order(order_id, account)
-            inbox.set_instagram_account_status(user_id, account, "ok", "")
-            status = check_res.get("status")
-            return {
-                "ok": True,
-                "outcome": "on_check" if status == "on_check" else "approved",
-                "action": res.get("action") or action,
-                "target": res.get("target") or order["url"],
-                "reward": check_res.get("reward", order.get("reward")),
-                "check_res": check_res,
-            }
+            inbox.update_instagram_session(user_id, acc_rec, getattr(ig_client, "cookie", ""), "ok")
+            report = _report_instagram_order(client, inbox, user_id, account, order_id, "check", expires)
+            if report.get("ok") and report["reward"] is None:
+                report["reward"] = order.get("reward")
+            return report
 
         err_msg = res.get("error") or "Thao tác Instagram thất bại."
         if res.get("not_found"):
-            _release_order_safely(client, order_id, account, broken=True)
-            return {"ok": False, "outcome": "broken", "action": action, "error": err_msg}
-
-        if res.get("auth_expired"):
-            _release_order_safely(client, order_id, account, broken=False)
-            inbox.set_instagram_account_status(user_id, account, "auth_expired", err_msg)
-            return {"ok": False, "outcome": "auth_expired", "action": action, "error": err_msg}
-
-        if res.get("rate_limited"):
-            _release_order_safely(client, order_id, account, broken=False)
-            inbox.set_instagram_account_status(user_id, account, "rate_limited", err_msg)
-            return {"ok": False, "outcome": "rate_limited", "action": action, "error": err_msg}
-
-        _release_order_safely(client, order_id, account, broken=False)
-        return {"ok": False, "outcome": "ignored", "action": action, "error": err_msg}
+            outcome = "broken"
+        elif res.get("auth_expired"):
+            outcome = "auth_expired"
+        elif res.get("rate_limited"):
+            outcome = "rate_limited"
+        else:
+            outcome = "ignored"
+        if outcome in {"auth_expired", "rate_limited"} and not inbox.update_instagram_session(
+            user_id, acc_rec, "", outcome, err_msg,
+        ):
+            outcome = "ignored"
+        operation = "cancel" if outcome == "broken" else "ignore"
+        release = _report_instagram_order(client, inbox, user_id, account, order_id, operation, expires)
+        return {"ok": False, "outcome": outcome, "action": action, "error": err_msg, "release": release}
     finally:
         if owned_client and hasattr(ig_client, "close"):
             ig_client.close()
@@ -205,7 +250,6 @@ def auto_confirm_instagram_account(
     ig_client = _make_ig_client(acc_rec["cookie"], acc_rec.get("proxy", ""), ig_client_factory)
 
     try:
-        old_cookie = acc_rec["cookie"]
         if state == "failed" and item.get("retry_after"):
             return {"ok": False, "state": "failed", "retry_after": int(item["retry_after"]),
                     "message": f"@{account} chưa đạt xác minh. Bot sẽ thử lại theo thời gian chờ của PR.SOCIAL."}
@@ -232,6 +276,9 @@ def auto_confirm_instagram_account(
                             "retry_after": 60,
                             "message": f"Đã tự động Like đơn đầu tiên #{order['id']} cho @{account} để xác minh.",
                         }
+                    if order_res and order_res["outcome"] == "report_pending":
+                        return {"state": "checking", "retry_after": 60,
+                                "message": f"Đã Like đơn xác minh #{order['id']} cho @{account}; đang chờ gửi kết quả PR.SOCIAL."}
                     if order_res and order_res.get("outcome") in {"auth_expired", "rate_limited"}:
                         return {
                             "ok": False,
@@ -267,9 +314,8 @@ def auto_confirm_instagram_account(
         post_url = item.get("post_url")
         if state == "waiting" and post_url:
             like_res = ig_client.like_post(post_url)
-            _sync_refreshed_cookie(inbox, user_id, account, old_cookie, ig_client)
             if like_res.get("ok"):
-                inbox.set_instagram_account_status(user_id, account, "ok", "")
+                inbox.update_instagram_session(user_id, acc_rec, getattr(ig_client, "cookie", ""), "ok")
                 return {
                     "ok": True,
                     "state": "checking",
@@ -277,10 +323,10 @@ def auto_confirm_instagram_account(
                     "message": f"Đã tự động Like bài xác minh cho @{account} ({post_url}). Chờ PR.SOCIAL kiểm tra.",
                 }
             if like_res.get("auth_expired"):
-                inbox.set_instagram_account_status(user_id, account, "auth_expired", like_res.get("error", ""))
+                inbox.update_instagram_session(user_id, acc_rec, "", "auth_expired", like_res.get("error", ""))
                 return {"ok": False, "state": "auth_expired", "message": like_res.get("error", "Cookie hết hạn.")}
             if like_res.get("rate_limited"):
-                inbox.set_instagram_account_status(user_id, account, "rate_limited", like_res.get("error", ""))
+                inbox.update_instagram_session(user_id, acc_rec, "", "rate_limited", like_res.get("error", ""))
                 return {"ok": False, "state": "rate_limited", "retry_after": 300, "message": like_res.get("error", "Giới hạn tốc độ.")}
             return {
                 "ok": False,
@@ -301,6 +347,17 @@ def auto_confirm_instagram_account(
 
 
 def onboard_instagram_account(client, inbox, user_id, account, *, ig_client_factory=None):
+    with inbox.instagram_job(user_id, account) as claimed:
+        if claimed and account not in inbox.pending_instagram_reports(user_id):
+            return _onboard_instagram_account(client, inbox, user_id, account, ig_client_factory)
+        state, _ = inbox.instagram_onboarding(user_id).get(account, ("pending", ""))
+        detail = f"@{account} đang làm đơn hoặc chờ gửi kết quả. Bot sẽ kiểm tra lại."
+        if state != "confirmed":
+            inbox.set_instagram_onboarding(user_id, account, state, detail, 10)
+        return {"state": state, "message": detail}
+
+
+def _onboard_instagram_account(client, inbox, user_id, account, ig_client_factory):
     try:
         result = auto_confirm_instagram_account(
             client, inbox, user_id, account, link_missing=True, ig_client_factory=ig_client_factory,
@@ -342,6 +399,7 @@ class _WorkerSession:
             "approved": 0,
             "broken": 0,
             "failed": 0,
+            "deferred": 0,
             "reward": 0.0,
             "paused": {},
             "current_account": "",
@@ -363,7 +421,7 @@ class InstagramWorkerManager:
     def is_running(self, user_id: int) -> bool:
         with self._lock:
             worker = self._workers.get(user_id)
-            return bool(worker and worker.thread and worker.thread.is_alive() and not worker.stop_event.is_set())
+            return bool(worker and worker.thread and worker.thread.is_alive())
 
     def status_text(self, user_id: int) -> str:
         with self._lock:
@@ -383,6 +441,7 @@ class InstagramWorkerManager:
             lines = [
                 f"Auto IG đang chạy ({elapsed})",
                 f"• Đã xử lý: {st['completed']}{limit_txt} đơn (duyệt/kiểm tra: {st['on_check'] + st['approved']} · hỏng: {st['broken']} · bỏ qua: {st['failed']})",
+                f"• Đã chuyển sang gửi lại kết quả: {st['deferred']} đơn",
                 f"• Thưởng dự kiến: ${st['reward']:.4f}",
                 f"• Acc tạm dừng: {paused_cnt}",
                 f"• Trạng thái: {status_line}",
@@ -410,6 +469,9 @@ class InstagramWorkerManager:
 
             accounts_map = {item["username"]: item for item in inbox.list_instagram_accounts(user_id)}
             queue_state = inbox.instagram_queue(user_id)
+            assignment = queue_state["assignment"]
+            if assignment and assignment["expires"] > time.time():
+                return "Bạn đang giữ một đơn thủ công. Hãy xử lý đơn đó trước khi bật Auto IG."
             usable = [
                 u for u in ready_instagram_accounts(inbox, user_id, accounts_map)
                 if accounts_map[u].get("cookie") and accounts_map[u].get("status") != "auth_expired"
@@ -504,7 +566,6 @@ class InstagramWorkerManager:
         max_consec_fail: int,
     ) -> None:
         worker_client, owns_pr_client = self._create_thread_client(parent_client)
-        ig_clients: Dict[str, Any] = {}
         account_cooldowns: Dict[str, float] = {}
         action_cooldowns: Dict[Tuple[str, str], float] = {}
         service_empty_until: Dict[str, float] = {}
@@ -527,8 +588,8 @@ class InstagramWorkerManager:
                 self._sync_initial_limits(worker_client, initial_names, action_cooldowns)
 
             while not worker.stop_event.is_set():
-                if worker.max_orders > 0 and worker.stats["completed"] >= worker.max_orders:
-                    stop_reason = f"Đã hoàn tất chỉ tiêu {worker.max_orders} đơn."
+                if worker.max_orders > 0 and worker.stats["completed"] + worker.stats["deferred"] >= worker.max_orders:
+                    stop_reason = f"Đã thao tác Instagram cho {worker.max_orders} đơn. Các báo cáo lỗi tạm thời sẽ được gửi lại."
                     break
 
                 if inbox.is_blocked(worker.user_id):
@@ -586,11 +647,15 @@ class InstagramWorkerManager:
                     else [mode]
                 )
                 ready_actions = [a for a in desired_actions if a in services_cache and service_empty_until.get(a, 0.0) <= now]
+                pending_reports = inbox.pending_instagram_reports(worker.user_id)
 
                 picked: Optional[Tuple[str, str, int]] = None
                 earliest_ready = now + 60.0
                 if ready_actions:
                     for uname in ordered:
+                        if uname in pending_reports:
+                            earliest_ready = min(earliest_ready, now + 5)
+                            continue
                         acc_wait = account_cooldowns.get(uname, 0.0)
                         if acc_wait > now:
                             earliest_ready = min(earliest_ready, acc_wait)
@@ -611,7 +676,9 @@ class InstagramWorkerManager:
                 if picked is None:
                     sleep_sec = max(3.0, min(60.0, earliest_ready - now))
                     with worker.lock:
-                        reason = worker.stats.get("cooldown_reason") or "Chờ nhịp/cooldown"
+                        reason = worker.stats.get("cooldown_reason") or (
+                            "Chờ gửi lại kết quả PR.SOCIAL" if pending_reports else "Chờ nhịp/cooldown"
+                        )
                         worker.stats["cooldown_until"] = now + sleep_sec
                         worker.stats["cooldown_reason"] = reason
                         worker.stats["last_event"] = f"{reason} (~{int(sleep_sec)}s)"
@@ -629,7 +696,10 @@ class InstagramWorkerManager:
                     worker.stats["last_event"] = f"Đang lấy đơn {action} cho @{account}"
 
                 try:
-                    order = worker_client.get_order(service_id, account)["response"]
+                    order, res = take_and_execute_ig_order(
+                        worker_client, inbox, worker.user_id, account, service_id, action,
+                        ig_client_factory=ig_client_factory, automatic=True,
+                    )
                 except PRSocialAPIError as err:
                     retry = int(err.retry_after or 60)
                     if err.code in {"api_token_invalid", "platform_not_allowed"}:
@@ -656,10 +726,14 @@ class InstagramWorkerManager:
                             worker.stats["cooldown_reason"] = f"Tạm hết đơn IG ({action}) trên PR.SOCIAL"
                         continue
                     if err.code == "flood":
+                        until = time.time() + max(5, retry)
                         with worker.lock:
-                            worker.stats["cooldown_until"] = time.time() + max(5, min(60, retry))
+                            worker.stats["cooldown_until"] = until
                             worker.stats["cooldown_reason"] = "PR.SOCIAL báo giới hạn tần suất (flood)"
-                        worker.stop_event.wait(max(5, min(60, retry)))
+                        if err.status_code == 429:
+                            worker.stop_event.wait(max(5, retry))
+                        else:
+                            account_cooldowns[account] = until
                         continue
                     if err.code == "account_check_failed":
                         paused_accounts[account] = err.code
@@ -672,23 +746,16 @@ class InstagramWorkerManager:
                     if err.code == "service_id_invalid":
                         services_ts = 0.0
                         continue
-                    worker.stop_event.wait(5)
+                    with worker.lock:
+                        worker.stats["last_error"] = f"Chưa lấy được đơn cho @{account}: PR.SOCIAL báo {err.code}."
+                        worker.stats["last_event"] = worker.stats["last_error"]
+                    worker.stop_event.wait(max(5, int(err.retry_after or 5)))
                     continue
 
-                if account not in ig_clients:
-                    rec = accounts_map[account]
-                    ig_clients[account] = _make_ig_client(rec["cookie"], rec.get("proxy", ""), ig_client_factory)
-
-                res = execute_ig_order(
-                    worker_client,
-                    inbox,
-                    worker.user_id,
-                    dict(order, action=order.get("action") or action),
-                    account,
-                    ig_client=ig_clients[account],
-                )
+                if order is None:
+                    account_cooldowns[account] = time.time() + 5
+                    continue
                 if not res:
-                    _release_order_safely(worker_client, order["id"], account, broken=False)
                     paused_accounts[account] = "Thiếu cookie"
                     continue
 
@@ -703,6 +770,13 @@ class InstagramWorkerManager:
                         worker.stats["reward"] += float(res.get("reward") or order.get("reward") or 0.0)
                         worker.stats["last_event"] = f"OK #{order['id']} ({action}) @ {account}"
                         worker.stats["last_error"] = ""
+                    elif res["outcome"] in {"report_pending", "report_failed"}:
+                        if res["outcome"] == "report_pending":
+                            worker.stats["deferred"] += 1
+                        else:
+                            worker.stats["failed"] += 1
+                        worker.stats["last_event"] = f"Đã thao tác #{order['id']} · {res['error']}"
+                        worker.stats["last_error"] = res["error"]
                     elif res["outcome"] == "broken":
                         worker.stats["broken"] += 1
                         detail = str(res.get("error") or "404").strip()[:70]
@@ -715,10 +789,6 @@ class InstagramWorkerManager:
                         worker.stats["last_event"] = f"Lỗi @{account}: {detail[:55]}"
                         worker.stats["last_error"] = f"#{order['id']} ({action}) @{account}: {detail}"
                         if res["outcome"] == "auth_expired":
-                            paused_accounts[account] = "Cookie hết hạn / checkpoint"
-                            cli = ig_clients.pop(account, None)
-                            if cli and hasattr(cli, "close"):
-                                cli.close()
                             notify(f"⚠️ @{account}: {res.get('error')} -> Đã tạm dừng tài khoản này.")
                         elif res["outcome"] == "rate_limited":
                             account_cooldowns[account] = time.time() + 900
@@ -740,7 +810,7 @@ class InstagramWorkerManager:
                                 cur_accs.remove(account)
                                 cur_accs.append(account)
                                 cur_state["issued"] = 0
-                        if res.get("ok"):
+                        if res.get("ok") or res["outcome"] in {"report_pending", "report_failed"}:
                             cur_state["next_action"] = "follow" if action == "like" else "like"
                         inbox.save_instagram_queue(worker.user_id, cur_state)
 
@@ -751,13 +821,13 @@ class InstagramWorkerManager:
                         int(cur_state.get("delay") or 15),
                         int(order.get("retry_after") or services_delay.get(action, 15)),
                     )
-                    account_cooldowns[account] = time.time() + jitter_delay(base_pace)
+                    account_cooldowns[account] = max(account_cooldowns.get(account, 0), time.time() + jitter_delay(base_pace))
 
                 if res.get("ok") and completed_now > 0 and completed_now % 10 == 0:
                     notify(self.status_text(worker.user_id))
 
                 # Nếu chỉ có 1 tài khoản đang hoạt động, chờ nhẹ trước vòng tiếp theo
-                if len(ordered) == 1 and (worker.max_orders == 0 or completed_now < worker.max_orders):
+                if len(ordered) == 1 and (worker.max_orders == 0 or completed_now + worker.stats["deferred"] < worker.max_orders):
                     wait_next = max(1.0, account_cooldowns[account] - time.time())
                     if wait_next > 2.5:
                         with worker.lock:
@@ -768,11 +838,8 @@ class InstagramWorkerManager:
                         worker.stats["cooldown_until"] = 0.0
                         worker.stats["cooldown_reason"] = ""
         except Exception as exc:
-            stop_reason = f"Lỗi hệ thống worker: {exc}"
+            stop_reason = f"Lỗi hệ thống worker ({type(exc).__name__})."
         finally:
-            for cli in ig_clients.values():
-                if hasattr(cli, "close"):
-                    cli.close()
             if owns_pr_client and hasattr(worker_client, "session"):
                 worker_client.session.close()
             with worker.lock:
@@ -789,6 +856,7 @@ class InstagramWorkerManager:
                 f"📊 Kết thúc Auto IG ({elapsed})\n"
                 f"• Lý do: {stop_reason}\n"
                 f"• Đã xử lý: {st['completed']} đơn (duyệt/chờ check: {st['on_check'] + st['approved']} · hỏng: {st['broken']} · bỏ qua: {st['failed']})\n"
+                f"• Đã chuyển sang gửi lại kết quả: {st['deferred']} đơn\n"
                 f"• Thưởng dự kiến: ${st['reward']:.4f}"
                 f"{paused_lines}"
             )

@@ -968,6 +968,18 @@ class InstagramEngineTest(unittest.TestCase):
         self.assertFalse(ig.like_post(self.LIKE_URL)["ok"])
         ig.session.post.assert_not_called()
 
+    def test_instagram_403_does_not_revoke_cookie_or_absorb_logged_out_session(self):
+        cookie = "sessionid=valid; ds_user_id=42"
+        ig = InstagramWebClient(cookie=cookie)
+        ig.session = Mock()
+        ig.session.get.return_value = Mock(
+            status_code=403, url=self.LIKE_URL, headers={}, cookies={"sessionid": "deleted"}, text="Forbidden",
+        )
+        result = ig.like_post(self.LIKE_URL)
+        self.assertIn("403", result["error"])
+        self.assertFalse(result.get("auth_expired"))
+        self.assertEqual(ig.cookie, cookie)
+
 
 class InteractiveMenuUXTest(unittest.TestCase):
     def test_worker_does_not_count_broken_orders_toward_target_and_records_error(self):
@@ -980,6 +992,7 @@ class InteractiveMenuUXTest(unittest.TestCase):
             {"response": {"id": 501, "url": "https://www.instagram.com/live_acc/", "reward": 0.002, "retry_after": 1}},
         ]
         client.check_order.return_value = {"ok": True, "status": "on_check", "reward": 0.002}
+        client.cancel_order.return_value = {"ok": True}
         fake_ig = Mock()
         fake_ig.cookie = "sessionid=s1; csrftoken=c1"
         fake_ig.execute_action.side_effect = [

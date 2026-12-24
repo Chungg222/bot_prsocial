@@ -4,17 +4,18 @@ import json
 import threading
 import urllib.parse
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event
 from unittest.mock import Mock, patch
 
 from ig_engine import InstagramWebClient
-from ig_worker import InstagramWorkerManager
+from ig_worker import InstagramWorkerManager, take_and_execute_ig_order
 from multiuser import UpdateQueue
-from prsocial import PRSocialClient
-from telegram_bot import reply_to, user_menu
+from prsocial import PRSocialAPIError, PRSocialClient
+from telegram_bot import process_users, reply_to, user_menu
 
 
 def private_update(update_id, user_id, text):
@@ -115,15 +116,15 @@ class MixedModeAndProxyTest(unittest.TestCase):
         client.check_order.return_value = {"ok": True, "status": "on_check", "reward": 0.002}
 
         executed = []
-        factory_kwargs = []
 
         fake_ig = Mock(spec=InstagramWebClient)
         fake_ig.cookie = "sessionid=s1; csrftoken=c1"
 
-        def exec_action(_client, _inbox, _uid, order, account, ig_client=None):
-            executed.append((order["action"], order["url"], account))
-            _client.check_order(order["id"], account)
-            return {"ok": True, "outcome": "on_check", "reward": 0.002, "error": ""}
+        def exec_action(action, url):
+            executed.append((action, url))
+            return {"ok": True, "action": action}
+
+        fake_ig.execute_action.side_effect = exec_action
 
         done = Event()
         notifications = []
@@ -145,7 +146,6 @@ class MixedModeAndProxyTest(unittest.TestCase):
                 inbox.save_instagram_queue(42, state)
 
                 with patch("ig_worker.jitter_delay", return_value=0.05), \
-                     patch("ig_worker.execute_ig_order", side_effect=exec_action), \
                      patch("ig_worker._make_ig_client", side_effect=lambda *a, **kw: fake_ig) as make_mock:
                     reply_to(
                         private_update(1, 42, "/ig_run 4")["message"], 42, client,
@@ -161,6 +161,122 @@ class MixedModeAndProxyTest(unittest.TestCase):
             finally:
                 manager.stop_all()
                 inbox.close()
+
+    def test_two_workers_isolate_same_order_id_and_resume_failed_report_after_restart(self):
+        clients, instagram, done, notices = {}, {}, {}, {}
+        both_running = Barrier(2, timeout=3)
+
+        def execute_in_parallel(*_):
+            both_running.wait()
+            return {"ok": True}
+
+        for uid in (42, 43):
+            client = clients[uid] = Mock(spec=PRSocialClient)
+            client.get_instagram_limits.return_value = {"accounts": []}
+            client.get_services.return_value = {"services": [
+                {"platform": "instagram", "action": "like", "service_id": 2, "available": 1},
+            ]}
+            client.get_order.return_value = {"response": {
+                "id": 11, "url": "https://www.instagram.com/p/TestPost/", "action": "like",
+            }}
+            client.check_order.return_value = {"ok": True, "status": "on_check"}
+            ig = instagram[uid] = Mock(spec=InstagramWebClient)
+            ig.cookie = f"sessionid=session-{uid}; ds_user_id={uid}"
+            ig.execute_action.side_effect = execute_in_parallel
+            done[uid], notices[uid] = Event(), []
+        clients[42].check_order.side_effect = [
+            PRSocialAPIError("flood", status_code=429, retry_after=20),
+            {"ok": True, "status": "on_check"},
+        ]
+
+        manager = InstagramWorkerManager()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "queue.sqlite3"
+            inbox = UpdateQueue(path)
+            try:
+                for uid in clients:
+                    account = f"ig_{uid}"
+                    inbox.save_instagram_accounts(uid, [{"username": account, "cookie": instagram[uid].cookie}])
+
+                    def notify(text, user_id=uid):
+                        notices[user_id].append(text)
+                        if "Kết thúc Auto IG" in text:
+                            done[user_id].set()
+
+                    manager.start(
+                        uid, clients[uid], None, inbox, notify, max_orders=1,
+                        ig_client_factory=lambda user_id=uid, **_: instagram[user_id],
+                    )
+                self.assertTrue(all(event.wait(5) for event in done.values()), notices)
+                self.assertIn("Đã chuyển sang gửi lại kết quả: 1 đơn", notices[42][-1])
+                self.assertIn("Đã xử lý: 1 đơn", notices[43][-1])
+                self.assertEqual(inbox.pending_instagram_reports(42), {"ig_42"})
+                self.assertEqual(inbox.pending_instagram_reports(43), set())
+            finally:
+                manager.stop_all()
+                inbox.close()
+
+            inbox = UpdateQueue(path)
+            try:
+                inbox.finish_instagram_report(42, "ig_42", 11, 0)
+                users = {uid: (client, None) for uid, client in clients.items()}
+                with patch("telegram_bot.send_reply", side_effect=lambda *_: inbox.stop()) as send:
+                    with ThreadPoolExecutor(1) as workers:
+                        job = workers.submit(process_users, inbox, "123:test", users)
+                        try:
+                            job.result(timeout=3)
+                        finally:
+                            inbox.stop()
+                self.assertIn("đã gửi lại thành công", send.call_args.args[3])
+                self.assertEqual(send.call_args.args[2]["chat"]["id"], 42)
+                self.assertEqual([call.args for call in clients[42].check_order.call_args_list], [(11, "ig_42")] * 2)
+                clients[43].check_order.assert_called_once_with(11, "ig_43")
+                self.assertEqual(inbox.pending_instagram_reports(42), set())
+                for uid in clients:
+                    instagram[uid].execute_action.assert_called_once()
+                    clients[uid].ignore_order.assert_not_called()
+            finally:
+                inbox.close()
+
+    def test_duplicate_instagram_identity_is_not_taken_twice_and_cookie_refresh_is_conditional(self):
+        client = Mock(spec=PRSocialClient)
+        with TemporaryDirectory() as directory:
+            inbox = UpdateQueue(Path(directory) / "queue.sqlite3")
+            try:
+                inbox.save_instagram_accounts(42, [{"username": "first", "cookie": "sessionid=old; ds_user_id=900"}])
+                inbox.save_instagram_accounts(43, [{"username": "other_name", "cookie": "sessionid=other; ds_user_id=900"}])
+                old = inbox.get_instagram_account(42, "first")
+                with inbox.instagram_job(42, "first") as claimed:
+                    self.assertTrue(claimed)
+                    self.assertEqual(take_and_execute_ig_order(client, inbox, 43, "other_name", 2, "like"), (None, None))
+                client.get_order.assert_not_called()
+                inbox.save_instagram_accounts(42, [{"username": "first", "cookie": "sessionid=new; ds_user_id=900"}])
+                self.assertFalse(inbox.update_instagram_session(42, old, "sessionid=expired", "auth_expired"))
+                self.assertEqual(inbox.get_instagram_account(42, "first")["cookie"], "sessionid=new; ds_user_id=900")
+                self.assertEqual(inbox.get_instagram_account(42, "first")["status"], "ok")
+            finally:
+                inbox.close()
+
+    def test_prsocial_http_429_shares_ip_backoff_without_blocking_reports(self):
+        base = "https://pr-fixture.test"
+        a = PRSocialClient("prsa_a", base_url=base)
+        b = PRSocialClient("prsa_b", base_url=base)
+        self.addCleanup(a.session.close)
+        self.addCleanup(b.session.close)
+        limited = Mock(status_code=429, headers={"Retry-After": "20"})
+        limited.json.side_effect = ValueError
+        approved = Mock(status_code=200, headers={}, json=lambda: {"ok": True})
+        with patch.object(PRSocialClient, "_ip_backoff", {}), \
+             patch.object(a.session, "request", return_value=limited), \
+             patch.object(b.session, "request", return_value=approved) as request:
+            with self.assertRaises(PRSocialAPIError) as initial:
+                a.get_order(2, "ig_a")
+            self.assertEqual(initial.exception.retry_after, 20)
+            with self.assertRaises(PRSocialAPIError) as blocked:
+                b.get_order(2, "ig_b")
+            self.assertEqual(blocked.exception.status_code, 429)
+            request.assert_not_called()
+            self.assertTrue(b.check_order(11, "ig_b")["ok"])
 
     def test_paged_list_tolerates_missing_optional_fields(self):
         client = Mock(spec=PRSocialClient)

@@ -5,11 +5,12 @@ import os
 import re
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Condition
 
 
-from ig_engine import looks_like_proxy_batch
+from ig_engine import looks_like_proxy_batch, parse_cookie_header
 
 
 IG_CREDENTIAL_WARNING = ("Không nhập cookie vào lệnh này. "
@@ -95,6 +96,11 @@ class UpdateQueue:
                 PRIMARY KEY (user_id, username)
             );
             CREATE INDEX IF NOT EXISTS instagram_onboarding_due ON instagram_onboarding(next_check);
+            CREATE TABLE IF NOT EXISTS instagram_order_reports (
+                user_id INTEGER NOT NULL, username TEXT NOT NULL, order_id INTEGER NOT NULL,
+                operation TEXT NOT NULL, key_scope TEXT NOT NULL, expires INTEGER NOT NULL, next_check INTEGER NOT NULL,
+                PRIMARY KEY (user_id, username)
+            );
             INSERT OR IGNORE INTO instagram_onboarding (user_id, username, state, next_check)
                 SELECT user_id, username, 'pending', 0 FROM instagram_accounts;
             INSERT OR IGNORE INTO instagram_onboarding (user_id, username, state, next_check)
@@ -109,6 +115,7 @@ class UpdateQueue:
         """)
         self.condition = Condition()
         self.running_users = set()
+        self.running_instagram = set()
         self.activations = {}
         self.ig_payloads = {}
         self.stopping = False
@@ -142,6 +149,7 @@ class UpdateQueue:
             self.db.execute("DELETE FROM instagram_queue WHERE user_id = ?", (user_id,))
             self.db.execute("DELETE FROM instagram_accounts WHERE user_id = ?", (user_id,))
             self.db.execute("DELETE FROM instagram_onboarding WHERE user_id = ?", (user_id,))
+            self.db.execute("DELETE FROM instagram_order_reports WHERE user_id = ?", (user_id,))
 
     def instagram_queue(self, user_id):
         with self.condition:
@@ -220,6 +228,60 @@ class UpdateQueue:
             self.db.execute("UPDATE instagram_onboarding SET next_check = ? WHERE user_id = ? AND next_check < ?",
                             (until, user_id, until))
 
+    @contextmanager
+    def instagram_job(self, user_id, username):
+        with self.condition:
+            account = self.get_instagram_account(user_id, username)
+            cookie = parse_cookie_header(account["cookie"]) if account else {}
+            identities = {("username", username.lower())}
+            identities.update((name, cookie[name]) for name in ("ds_user_id", "sessionid") if cookie.get(name))
+            claimed = self.running_instagram.isdisjoint(identities)
+            if claimed:
+                self.running_instagram.update(identities)
+        try:
+            yield claimed
+        finally:
+            if claimed:
+                with self.condition:
+                    self.running_instagram.difference_update(identities)
+
+    def pending_instagram_reports(self, user_id):
+        with self.condition:
+            return {row[0] for row in self.db.execute(
+                "SELECT username FROM instagram_order_reports WHERE user_id = ?",
+                (user_id,),
+            )}
+
+    def has_instagram_report(self, user_id, account, order_id):
+        with self.condition:
+            return self.db.execute(
+                "SELECT 1 FROM instagram_order_reports WHERE user_id = ? AND username = ? AND order_id = ?",
+                (user_id, account, order_id),
+            ).fetchone() is not None
+
+    def save_instagram_report(self, user_id, account, order_id, operation, key_scope, expires, next_check):
+        with self.condition, self.db:
+            self.db.execute(
+                "INSERT INTO instagram_order_reports VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (user_id, account, order_id, operation, key_scope, expires, next_check),
+            )
+            self.condition.notify_all()
+
+    def finish_instagram_report(self, user_id, account, order_id, next_check=None):
+        with self.condition, self.db:
+            if next_check is None:
+                self.db.execute(
+                    "DELETE FROM instagram_order_reports WHERE user_id = ? AND username = ? AND order_id = ?",
+                    (user_id, account, order_id),
+                )
+            else:
+                self.db.execute(
+                    """UPDATE instagram_order_reports SET next_check = ?
+                       WHERE user_id = ? AND username = ? AND order_id = ?""",
+                    (next_check, user_id, account, order_id),
+                )
+            self.condition.notify_all()
+
     def get_instagram_account(self, user_id, username):
         clean = username.strip().removeprefix("@").lower()
         with self.condition:
@@ -258,21 +320,16 @@ class UpdateQueue:
             for row in rows
         ]
 
-    def update_instagram_account_cookie(self, user_id, username, cookie):
-        clean = username.strip().removeprefix("@").lower()
+    def update_instagram_session(self, user_id, account, new_cookie, status=None, detail=""):
         with self.condition, self.db:
-            self.db.execute(
-                "UPDATE instagram_accounts SET cookie = ?, updated_at = ? WHERE user_id = ? AND username = ?",
-                (cookie.strip(), int(time.time()), user_id, clean),
+            updated = self.db.execute(
+                """UPDATE instagram_accounts
+                   SET cookie = ?, status = COALESCE(?, status), last_error = COALESCE(?, last_error), updated_at = ?
+                   WHERE user_id = ? AND username = ? AND cookie = ? AND proxy = ?""",
+                (new_cookie or account["cookie"], status, detail[:200] if status else None, int(time.time()),
+                 user_id, account["username"], account["cookie"], account["proxy"]),
             )
-
-    def set_instagram_account_status(self, user_id, username, status, last_error=""):
-        clean = username.strip().removeprefix("@").lower()
-        with self.condition, self.db:
-            self.db.execute(
-                "UPDATE instagram_accounts SET status = ?, last_error = ?, updated_at = ? WHERE user_id = ? AND username = ?",
-                (status, (last_error or "")[:200], int(time.time()), user_id, clean),
-            )
+            return bool(updated.rowcount)
 
     def set_instagram_proxies(self, user_id, targeted, pool, target_order=None):
         now = int(time.time())
@@ -495,6 +552,18 @@ class UpdateQueue:
     def take(self, users=None):
         with self.condition:
             while not self.stopping:
+                if users is not None:
+                    reports = self.db.execute(
+                        """SELECT user_id, username, order_id, operation, key_scope, expires
+                           FROM instagram_order_reports WHERE next_check <= ?
+                             AND user_id NOT IN (SELECT user_id FROM blocked_users)
+                           ORDER BY expires, next_check, user_id, username""",
+                        (int(time.time()),),
+                    )
+                    for user_id, account, order_id, operation, key_scope, expires in reports:
+                        if user_id in users and user_id not in self.running_users:
+                            self.running_users.add(user_id)
+                            return None, user_id, {"ig_report": (account, order_id, operation, key_scope, expires)}
                 rows = self.db.execute("SELECT update_id, user_id, message FROM pending ORDER BY update_id")
                 for update_id, user_id, message in rows:
                     if user_id not in self.running_users:

@@ -358,6 +358,14 @@ class InstagramWebClient:
     def get_logged_in_uid(self) -> str:
         return parse_cookie_header(self.cookie).get("ds_user_id", "")
 
+    @staticmethod
+    def _needs_login(resp: Any) -> bool:
+        url = str(getattr(resp, "url", "") or "")
+        location = resp.headers.get("Location", "") if 300 <= resp.status_code < 400 else ""
+        return resp.status_code == 401 or any(
+            path in url or path in location for path in ("/accounts/login", "/challenge", "/checkpoint")
+        )
+
     def verify_auth(self) -> Dict[str, Any]:
         if not self.is_configured:
             return {"ok": False, "detail": "Chưa cấu hình Cookie Instagram (cần sessionid / csrftoken)."}
@@ -372,8 +380,7 @@ class InstagramWebClient:
                 allow_redirects=True,
             )
             self._absorb_response_cookies(resp)
-            final_url = str(getattr(resp, "url", "") or "")
-            if "/accounts/login" in final_url or "/challenge" in final_url:
+            if self._needs_login(resp):
                 return {"ok": False, "auth_expired": True, "detail": "Cookie Instagram đã hết hạn hoặc bị checkpoint."}
             if resp.status_code == 200:
                 uid = self.get_logged_in_uid() or "-"
@@ -385,7 +392,7 @@ class InstagramWebClient:
             return {"ok": False, "detail": f"Lỗi kết nối Instagram: {exc}"}
 
     def _absorb_response_cookies(self, resp: Any) -> None:
-        if not self.cookie:
+        if not self.cookie or resp.status_code != 200 or self._needs_login(resp):
             return
         try:
             hdrs = getattr(resp, "headers", None)
@@ -396,7 +403,10 @@ class InstagramWebClient:
             rc = getattr(resp, "cookies", None)
             if not rc or not hasattr(rc, "items"):
                 return
-            updates = {str(k): str(v) for k, v in rc.items() if k and v}
+            updates = {str(k): str(v) for k, v in rc.items() if k and v and str(v).lower() != "deleted"}
+            uid = self.get_logged_in_uid()
+            if uid and updates.get("ds_user_id", uid) != uid:
+                return
             if updates:
                 self.cookie = merge_cookie_headers(self.cookie, updates)
         except Exception:
@@ -552,16 +562,11 @@ class InstagramWebClient:
             return {"ok": False, "not_found": True, "error": f"Tài khoản IG @{username} không tồn tại (404)."}
         if resp.status_code == 429:
             return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ (429)."}
-        if resp.status_code in (401, 403):
+        if self._needs_login(resp):
             self._session_tokens = {}
             return {"ok": False, "auth_expired": True, "error": f"Cookie Instagram bị từ chối (HTTP {resp.status_code})."}
         if resp.status_code != 200:
             return {"ok": False, "error": f"Instagram trả HTTP {resp.status_code} khi mở @{username}."}
-
-        final_url = str(getattr(resp, "url", "") or profile_url)
-        if "/accounts/login" in final_url or "/challenge" in final_url:
-            self._session_tokens = {}
-            return {"ok": False, "auth_expired": True, "error": "Cookie Instagram hết hạn hoặc bị checkpoint."}
 
         html_txt = resp.text or ""
 
@@ -589,7 +594,7 @@ class InstagramWebClient:
 
         tokens = self._graphql_tokens(html_txt)
         if not tokens["fb_dtsg"]:
-            return {"ok": False, "auth_expired": True, "error": "Không tìm thấy fb_dtsg (Cookie IG có thể đã hết hạn)."}
+            return {"ok": False, "error": "Trang Instagram không cung cấp token phiên để Follow. Kiểm tra lại cookie và kết nối."}
 
         base_tokens = dict(tokens, ok=True, lsd=tokens["lsd"] or "gqT7CsO0GQv0OewJfbPtgv")
         self._session_tokens = dict(base_tokens)
@@ -634,11 +639,13 @@ class InstagramWebClient:
             if resp.status_code in (400, 401, 403) and used_cache and attempt == 0:
                 self._session_tokens = {}
                 continue
+            if self._needs_login(resp):
+                self._session_tokens = {}
+                return {"ok": False, "auth_expired": True, "error": "Instagram yêu cầu đăng nhập hoặc xác minh lại."}
             if resp.status_code != 200:
                 self._session_tokens = {}
                 return {
                     "ok": False,
-                    "auth_expired": resp.status_code in (401, 403),
                     "error": f"Instagram GraphQL trả HTTP {resp.status_code}",
                 }
 
@@ -696,10 +703,7 @@ class InstagramWebClient:
 
     @staticmethod
     def _like_http_error(response: Any, step: str) -> Optional[Dict[str, Any]]:
-        url = str(getattr(response, "url", "") or "")
-        location = response.headers.get("Location", "") if 300 <= response.status_code < 400 else ""
-        auth_redirect = any(path in url or path in location for path in ("/accounts/login", "/challenge", "/checkpoint"))
-        if response.status_code in (401, 403) or auth_redirect:
+        if InstagramWebClient._needs_login(response):
             return {"ok": False, "auth_expired": True, "error": "Cookie Instagram bị từ chối hoặc cần xác minh đăng nhập."}
         if response.status_code == 429:
             return {"ok": False, "rate_limited": True, "error": "Instagram giới hạn tốc độ Like (429)."}
