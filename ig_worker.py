@@ -446,6 +446,10 @@ def _onboard_instagram_account(client, inbox, user_id, account, ig_client_factor
             "message": f"@{account}: PR.SOCIAL chưa xử lý được ({err.code}).",
         }
     state = result["state"]
+    if state == "confirmed":
+        result = {**result, "message": f"@{account}: PR.SOCIAL đã xác nhận liên kết. Trạng thái này không xác minh cookie Instagram."}
+    elif not result["message"].startswith(f"@{account}"):
+        result = {**result, "message": f"@{account}: {result['message']}"}
     retry = int(result.get("retry_after") or 60)
     if state in {"confirmed", "invalid", "auth_expired", "api_token_invalid", "platform_not_allowed"}:
         delay = None
