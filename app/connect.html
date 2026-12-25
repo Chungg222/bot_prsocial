@@ -1,0 +1,35 @@
+<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kết nối Instagram</title><script src="https://telegram.org/js/telegram-web-app.js"></script>
+<h1>Kết nối Instagram</h1><form id="connection" autocomplete="off">
+<p><label>Tài khoản IG <input name="alias" required maxlength="30"></label>
+<p><label>WebKey <input name="webkey" type="password" required></label>
+<p><label>PR.SOCIAL API token <input name="pr_token" type="password" required></label>
+<p><label>Tên tuyến proxy do quản trị viên cấp (để trống nếu đi trực tiếp) <input name="route"></label>
+<p><label>File cookie Netscape chỉ của Instagram <input name="file" type="file" required></label>
+<p><label><input type="checkbox" name="consent" required> Tôi cho phép dùng phiên của chính mình để chạy Auto IG.</label>
+<p><button>Kết nối</button></form><p id="result" role="status"></p>
+<script>
+const form = document.querySelector('form');
+const ticket = location.hash.slice(1);
+history.replaceState(null, '', location.pathname);
+form.onsubmit = async event => {
+  event.preventDefault();
+  const file = form.elements.file.files[0];
+  if (!file || file.size > 32768) { result.textContent = 'File tối đa 32 KiB.'; return; }
+  form.querySelector('button').disabled = true;
+  try {
+    const data = Object.fromEntries(new FormData(form));
+    delete data.file;
+    Object.assign(data, {cookies: await file.text(), ticket, consent: true, init: Telegram.WebApp.initData});
+    const response = await fetch('/connect', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)});
+    if (response.ok) {
+      const account = await response.json();
+      result.textContent = account.ready ? 'Đã kết nối. Sẵn sàng chạy Auto IG.'
+        : 'Đã lưu phiên. Nếu chưa liên kết, gửi /ig_link ' + data.alias + ' confirm. Sau khi xác minh trên PR.SOCIAL, gửi /ig_check ' + data.alias + '.';
+    } else {
+      result.textContent = 'Không thể kết nối. Mở lại /connect để thử lại.';
+    }
+  } catch { result.textContent = 'Không thể kết nối.'; }
+  finally { form.reset(); }
+};
+</script></html>

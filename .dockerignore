@@ -7,3 +7,11 @@
 !prsocial.py
 !telegram_bot.py
 !webkey.py
+!order_log.py
+!app/
+!app/*.py
+!app/connect.html
+!migrations/
+!migrations/*.sql
+!deployment/
+!deployment/requirements.txt

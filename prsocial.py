@@ -6,8 +6,11 @@ Docs: https://api.pr.social/docs/worker
 from __future__ import annotations
 
 import json
+import math
 import os
+import time
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterable, List, Optional, Sequence, Union
 
 import requests
@@ -45,6 +48,8 @@ class PRSocialClient:
     """Client đầy đủ cho PR.SOCIAL Public API v1."""
 
     BASE_URL = "https://api.pr.social/api/v1"
+    _rate_lock = Lock()
+    _ip_backoff: dict[tuple[str, bool], float] = {}
 
     def __init__(
         self,
@@ -77,6 +82,12 @@ class PRSocialClient:
             if not self.api_token:
                 raise PRSocialAPIError("api_token_missing")
             query["api_token"] = self.api_token
+        # PR.SOCIAL áp dụng HTTP 429 theo IP. Giữ báo kết quả tách khỏi nhóm lấy đơn.
+        rate_scope = (self.base_url, path in {"/check", "/report", "/ignore", "/cancel"})
+        with self._rate_lock:
+            remaining = math.ceil(self._ip_backoff.get(rate_scope, 0) - time.monotonic())
+        if remaining > 0:
+            raise PRSocialAPIError("flood", status_code=429, retry_after=remaining)
 
         try:
             resp = self.session.request(
@@ -88,6 +99,20 @@ class PRSocialClient:
             )
         except requests.RequestException as exc:
             raise PRSocialAPIError("network_error", status_code=0, data={"detail": str(exc)}) from exc
+
+        if resp.status_code == 429:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            try:
+                retry = max(1, int(data.get("retry_after") or resp.headers.get("Retry-After") or 60))
+            except (TypeError, ValueError):
+                retry = 60
+            with self._rate_lock:
+                self._ip_backoff[rate_scope] = max(self._ip_backoff.get(rate_scope, 0), time.monotonic() + retry)
+            raise PRSocialAPIError("flood", status_code=429, retry_after=retry, data=data)
 
         try:
             data = resp.json()

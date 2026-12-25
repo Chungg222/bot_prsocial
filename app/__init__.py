@@ -1,0 +1,1 @@
+"""Tenant-isolated Telegram application."""

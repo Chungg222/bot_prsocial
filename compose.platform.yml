@@ -1,0 +1,85 @@
+name: prsocial-platform
+x-env: &common
+  BOT_ID: ${BOT_ID:?set numeric BOT_ID}
+  PORTAL_ORIGIN: ${PORTAL_ORIGIN:?set PORTAL_ORIGIN}
+  WEBKEY_URL: ${WEBKEY_URL:?set WEBKEY_URL}
+  ALLOWED_TELEGRAM_IDS: ${ALLOWED_TELEGRAM_IDS:?set ALLOWED_TELEGRAM_IDS}
+  ADMIN_TELEGRAM_IDS: ${ADMIN_TELEGRAM_IDS:-}
+  MAX_GLOBAL_ACTIVE_JOBS: ${MAX_GLOBAL_ACTIVE_JOBS:-4}
+  MAX_GLOBAL_QUEUED_JOBS: ${MAX_GLOBAL_QUEUED_JOBS:-100}
+x-worker-env: &credentials
+  <<: *common
+  DATABASE_URL: postgresql://bot_worker:${WORKER_PASSWORD:?set WORKER_PASSWORD}@db/platform
+  CREDENTIAL_KEYS: ${CREDENTIAL_KEYS:?set CREDENTIAL_KEYS}
+  ACTIVE_KEY: ${ACTIVE_KEY:?set ACTIVE_KEY}
+  PROXY_ROUTES: ${PROXY_ROUTES:-}
+x-app: &app
+  build: {context: ., dockerfile: deployment/platform.Dockerfile}
+  restart: unless-stopped
+  read_only: true
+  tmpfs: ["/tmp:size=32m,mode=1777"]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 64
+  mem_limit: 384m
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: platform
+      POSTGRES_DB: platform
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD}
+      GATEWAY_PASSWORD: ${GATEWAY_PASSWORD:?set GATEWAY_PASSWORD}
+      WORKER_PASSWORD: ${WORKER_PASSWORD:?set WORKER_PASSWORD}
+      PORTAL_PASSWORD: ${PORTAL_PASSWORD:?set PORTAL_PASSWORD}
+      DELIVERY_PASSWORD: ${DELIVERY_PASSWORD:?set DELIVERY_PASSWORD}
+    volumes: [pg:/var/lib/postgresql/data, "./deployment/roles.sh:/docker-entrypoint-initdb.d/roles.sh:ro"]
+    restart: unless-stopped
+    healthcheck: {test: [CMD-SHELL, "pg_isready -U platform -d platform"], interval: 5s, timeout: 3s, retries: 12}
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru]
+    volumes: [fsm:/data]
+    restart: unless-stopped
+    healthcheck: {test: [CMD, redis-cli, ping], interval: 5s, timeout: 3s, retries: 12}
+  migrate:
+    <<: *app
+    restart: "no"
+    depends_on: {db: {condition: service_healthy}}
+    command: [python, -m, app, migrate]
+    environment:
+      BOT_ID: ${BOT_ID:?set numeric BOT_ID}
+      DATABASE_URL: postgresql://platform:${PG_PASSWORD:?set PG_PASSWORD}@db/platform
+  gateway:
+    <<: *app
+    depends_on: {migrate: {condition: service_completed_successfully}, redis: {condition: service_healthy}}
+    environment:
+      <<: *common
+      DATABASE_URL: postgresql://bot_gateway:${GATEWAY_PASSWORD:?set GATEWAY_PASSWORD}@db/platform
+      REDIS_URL: redis://redis:6379/0
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN}
+  worker:
+    <<: *app
+    init: true
+    stop_grace_period: 2m
+    command: [python, -m, app, worker]
+    environment: *credentials
+  portal:
+    <<: *app
+    command: [uvicorn, app.portal:create_app, --factory, --host, 0.0.0.0, --port, "8000", --no-access-log]
+    ports: ["127.0.0.1:8010:8000"]
+    environment:
+      <<: *credentials
+      DATABASE_URL: postgresql://bot_portal:${PORTAL_PASSWORD:?set PORTAL_PASSWORD}@db/platform
+      REDIS_URL: redis://redis:6379/0
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN}
+  delivery:
+    <<: *app
+    command: [python, -m, app, delivery]
+    environment:
+      <<: *common
+      DATABASE_URL: postgresql://bot_delivery:${DELIVERY_PASSWORD:?set DELIVERY_PASSWORD}@db/platform
+      BOT_TOKEN: ${BOT_TOKEN:?set BOT_TOKEN}
+volumes: {pg: {}, fsm: {}}
