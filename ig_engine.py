@@ -380,6 +380,18 @@ class InstagramWebClient:
         )
 
     @staticmethod
+    def _login_html_detected(html: str) -> bool:
+        """Nhận diện trang login trả HTTP 200 không redirect (không quét toàn bộ JS bundle)."""
+        title = re.search(r"<title[^>]*>(.*?)</title>", html or "", flags=re.I | re.S)
+        if not title:
+            return False
+        text = re.sub(r"\s+", " ", title.group(1)).strip().lower()
+        return text in {
+            "log in • instagram", "log in | instagram", "log in to instagram",
+            "đăng nhập • instagram", "đăng nhập | instagram",
+        }
+
+    @staticmethod
     def _settings_viewer(html: str) -> dict:
         # PolarisViewer describes the signed-in user; other IDs on the page may be unrelated.
         for match in re.finditer(r'\[\s*"PolarisViewer"\s*,\s*\[\s*\]\s*,\s*', html):
@@ -598,7 +610,8 @@ class InstagramWebClient:
             self._absorb_response_cookies(resp)
         except Exception as exc:
             self._diag("ig_context", code=type(exc).__name__)
-            return {"ok": False, "error": f"Lỗi kết nối Instagram ({type(exc).__name__})."}
+            return {"ok": False, "error_code": "network_error", "network_error": True,
+                    "error": f"Lỗi kết nối Instagram ({type(exc).__name__})."}
 
         self._diag("ig_context", status=resp.status_code)
         if resp.status_code == 404:
@@ -616,6 +629,11 @@ class InstagramWebClient:
             return {"ok": False, "error": f"Instagram trả HTTP {resp.status_code} khi mở @{username}."}
 
         html_txt = resp.text or ""
+        if self._login_html_detected(html_txt):
+            self._session_tokens = {}
+            self._diag("ig_context", code="auth_expired")
+            return {"ok": False, "auth_expired": True, "error_code": "auth_expired",
+                    "error": "Cookie Instagram bị từ chối hoặc cần xác minh đăng nhập."}
 
         def find_pat(pat: str, default: str = "") -> str:
             m = re.search(pat, html_txt)
@@ -829,7 +847,8 @@ class InstagramWebClient:
             self._absorb_response_cookies(page)
         except Exception as exc:
             self._diag("ig_context", code=type(exc).__name__)
-            return {"ok": False, "error": f"Lỗi kết nối khi mở bài Instagram ({type(exc).__name__})."}
+            return {"ok": False, "error_code": "network_error", "network_error": True,
+                    "error": f"Lỗi kết nối khi mở bài Instagram ({type(exc).__name__})."}
         self._diag("ig_context", status=page.status_code)
         if page.status_code == 404:
             self._diag("ig_context", code="not_found")
@@ -841,18 +860,30 @@ class InstagramWebClient:
             return error
 
         html = page.text or ""
+        if self._login_html_detected(html):
+            self._session_tokens = {}
+            self._diag("ig_context", code="auth_expired")
+            return {"ok": False, "auth_expired": True, "error_code": "auth_expired",
+                    "error": "Cookie Instagram bị từ chối hoặc cần xác minh đăng nhập."}
         media = self._find_post_media(html, shortcode, media_id)
-        if not media and any(marker in html.lower() for marker in (
-            "sorry, this page isn't available", "the link you followed may be broken", "trang này hiện không khả dụng",
-        )):
-            return {"ok": False, "not_found": True, "error": "Bài viết Instagram không khả dụng."}
+        if not media:
+            if any(marker in html.lower() for marker in (
+                "sorry, this page isn't available", "the link you followed may be broken", "trang này hiện không khả dụng",
+            )):
+                self._diag("ig_context", code="not_found")
+                return {"ok": False, "not_found": True, "error": "Bài viết Instagram không khả dụng."}
+            self._diag("ig_context", code="missing_like_data")
+            return {"ok": False, "error_code": "missing_like_data", "missing_like_data": True,
+                    "error": f"Không tìm thấy dữ liệu Like cho đúng bài Instagram ({shortcode})."}
 
         success = {"ok": True, "action": "like", "target": shortcode, "media_id": media_id}
         if media.get("has_liked") is True:
             return dict(success, via="already_liked")
         tracking_token = media.get("organic_tracking_token")
         if not isinstance(tracking_token, str) or not tracking_token:
-            return {"ok": False, "error": f"Không tìm thấy dữ liệu Like cho đúng bài Instagram ({shortcode})."}
+            self._diag("ig_context", code="missing_like_data")
+            return {"ok": False, "error_code": "missing_like_data", "missing_like_data": True,
+                    "error": f"Không tìm thấy dữ liệu Like cho đúng bài Instagram ({shortcode})."}
 
         ctx = self._graphql_tokens(html)
         cookie_uid = self.get_logged_in_uid()

@@ -131,8 +131,9 @@ class InstagramAdapter:
         code = str(diag.get("error_code") or "")
         # Never persist arbitrary error messages, URLs, HTML or response bodies.
         if not re.fullmatch(r"[0-9]{1,12}", code) and code not in {
-            "field_exception", "auth_expired", "rate_limited", "missing_target_id", "not_confirmed",
-            "missing_fb_dtsg", "missing_session_tokens", "target_unavailable", "invalid_json",
+            "field_exception", "auth_expired", "rate_limited", "network_error", "missing_like_data",
+            "missing_target_id", "not_confirmed", "missing_fb_dtsg", "missing_session_tokens",
+            "target_unavailable", "invalid_json",
         }:
             code = None
         return (stage if stage in {"ig_action", "ig_context"} else "acting",
