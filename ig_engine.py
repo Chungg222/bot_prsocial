@@ -190,9 +190,19 @@ def parse_ig_account_lines(text: str, max_items: int = 500) -> List[Dict[str, st
         parts = line.split("|", 2)
         raw_user = parts[0].strip().removeprefix("@").lower()
         if not re.fullmatch(r"[a-z0-9._]{1,30}", raw_user):
-            raise ValueError(f"Dòng {idx}: username Instagram không hợp lệ ('{parts[0].strip()}').")
+            raise ValueError(f"Dòng {idx}: username Instagram không hợp lệ.")
 
         raw_cookie = parts[1].strip()
+        # Identity-bearing cookie fields must be unambiguous. Do not let a
+        # second field silently replace the first, or echo secrets on error.
+        seen_identity = set()
+        for part in raw_cookie.split(";"):
+            key, sep, _ = part.partition("=")
+            key = key.strip().lower()
+            if sep and key in {"ds_user_id", "sessionid", "csrftoken"}:
+                if key in seen_identity:
+                    raise ValueError(f"Dòng {idx} (@{raw_user}): trường cookie bị trùng ({key}); cần xác minh lại phiên.")
+                seen_identity.add(key)
         c_map = parse_cookie_header(raw_cookie)
         if not raw_cookie or "=" not in raw_cookie or not c_map:
             raise ValueError(f"Dòng {idx} (@{raw_user}): thiếu hoặc sai định dạng Cookie Instagram.")
@@ -200,13 +210,15 @@ def parse_ig_account_lines(text: str, max_items: int = 500) -> List[Dict[str, st
             raise ValueError(f"Dòng {idx} (@{raw_user}): Cookie cần có sessionid hoặc csrftoken.")
 
         raw_proxy = parts[2].strip() if len(parts) >= 3 else ""
-        norm_proxy = normalize_proxy_url(raw_proxy) if raw_proxy else ""
+        try:
+            norm_proxy = normalize_proxy_url(raw_proxy) if raw_proxy else ""
+        except ValueError:
+            raise ValueError(f"Dòng {idx} (@{raw_user}): proxy không hợp lệ.") from None
 
-        items[raw_user] = {
-            "username": raw_user,
-            "cookie": raw_cookie,
-            "proxy": norm_proxy,
-        }
+        item = {"username": raw_user, "cookie": raw_cookie, "proxy": norm_proxy}
+        if raw_user in items and items[raw_user] != item:
+            raise ValueError(f"Dòng {idx} (@{raw_user}): có hai bản ghi phiên khác nhau cho cùng username.")
+        items[raw_user] = item
         if len(items) > max_items:
             raise ValueError(f"Hàng chờ hỗ trợ tối đa {max_items} tài khoản Instagram.")
 
@@ -387,8 +399,10 @@ class InstagramWebClient:
         self._session_tokens_ts = 0.0
         self.diagnostic["identity"] = label
         self._diag("ig_context", code=code)
+        message = ("ID trong phiên không khớp với ID đọc được từ Instagram."
+                   if code == "actor_mismatch" else "Không đủ dữ liệu để xác minh danh tính Instagram.")
         return {"ok": False, "auth_expired": True, "identity_mismatch": code == "actor_mismatch",
-                "error_code": code, "error": "Dừng an toàn: không xác minh được đúng danh tính Instagram. Kiểm tra lại phiên đăng nhập."}
+                "error_code": code, "error": f"Dừng an toàn ({code}): {message} Kiểm tra lại phiên đăng nhập."}
 
     def close(self) -> None:
         if self.session is not None and hasattr(self.session, "close"):
