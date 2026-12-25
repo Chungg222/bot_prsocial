@@ -795,10 +795,10 @@ class InstagramWebClient:
     @staticmethod
     def _like_http_error(response: Any, step: str) -> Optional[Dict[str, Any]]:
         if InstagramWebClient._needs_login(response):
-            return {"ok": False, "error_code": "auth_expired",
+            return {"ok": False, "auth_expired": True, "error_code": "auth_expired",
                     "error": "Cookie Instagram bị từ chối hoặc cần xác minh đăng nhập."}
         if response.status_code == 429:
-            return {"ok": False, "error_code": "rate_limited",
+            return {"ok": False, "error_code": "rate_limited", "rate_limited": True,
                     "error": "Instagram giới hạn tốc độ Like (429)."}
         if response.status_code != 200:
             return {"ok": False, "error_code": f"http_{response.status_code}",
@@ -836,6 +836,8 @@ class InstagramWebClient:
             return {"ok": False, "not_found": True, "error": "Bài viết Instagram không tồn tại (404)."}
         if error := self._like_http_error(page, "mở bài viết"):
             self._diag("ig_context", code=error.get("error_code"))
+            if error.get("auth_expired"):
+                self._session_tokens = {}
             return error
 
         html = page.text or ""
@@ -895,6 +897,8 @@ class InstagramWebClient:
         self._diag("ig_action", status=response.status_code)
         if error := self._like_http_error(response, "gửi Like qua GraphQL"):
             self._diag("ig_action", code=error.get("error_code"))
+            if error.get("auth_expired"):
+                self._session_tokens = {}
             return error
         try:
             result = json.loads((response.text or "").lstrip().removeprefix("for (;;);"))
