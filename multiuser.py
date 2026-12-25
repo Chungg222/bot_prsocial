@@ -307,6 +307,7 @@ class UpdateQueue:
         if not row:
             return None
         return {
+            "user_id": user_id,
             "username": row[0],
             "cookie": row[1],
             "proxy": row[2],
@@ -324,6 +325,7 @@ class UpdateQueue:
             ).fetchall()
         return [
             {
+                "user_id": user_id,
                 "username": row[0],
                 "cookie": row[1],
                 "proxy": row[2],
@@ -362,7 +364,25 @@ class UpdateQueue:
             return self.db.execute(sql, params).rowcount
 
     def update_instagram_session(self, user_id, account, new_cookie, status=None, detail=""):
+        # Bind the snapshot to its owner even when both tenants have identical
+        # usernames and cookies. A caller passing a foreign snapshot must not
+        # update either tenant's credentials.
+        if account.get("user_id") != user_id:
+            return False
         with self.condition, self.db:
+            old_uid = parse_cookie_header(account["cookie"]).get("ds_user_id")
+            if new_cookie and old_uid and parse_cookie_header(new_cookie).get("ds_user_id") != old_uid:
+                # A changed or missing identity is not a valid session refresh.
+                # Quarantine only the still-current record; never overwrite a
+                # newer login or store the untrusted cookie.
+                self.db.execute(
+                    """UPDATE instagram_accounts
+                       SET status = 'auth_expired', last_error = ?, updated_at = ?
+                       WHERE user_id = ? AND username = ? AND cookie = ? AND proxy = ?""",
+                    ("Danh tính phiên thay đổi; cần xác minh lại.", int(time.time()),
+                     user_id, account["username"], account["cookie"], account["proxy"]),
+                )
+                return False
             updated = self.db.execute(
                 """UPDATE instagram_accounts
                    SET cookie = ?, status = COALESCE(?, status), last_error = COALESCE(?, last_error), updated_at = ?
