@@ -1,5 +1,9 @@
 # Bot Telegram cho PR.SOCIAL
 
+**Runtime mới cho Auto IG (staging):** xem [cài đặt, chuyển đổi dữ liệu và rollback](docs/platform.md)
+và [audit upstream](docs/platform-audit.md). Gateway mới là `python -m app gateway`, worker chạy riêng.
+Hướng dẫn bên dưới là cho bot SQLite hiện tại; không bật hai gateway cùng token.
+
 Bot dùng `PRSocialClient` trong `prsocial.py` và chạy bằng long polling. Bạn nhận link nhiệm vụ trong chat riêng, thực hiện thao tác bằng tài khoản đã liên kết rồi gửi kết quả từ Telegram.
 
 ## Cài đặt một người trên Windows
