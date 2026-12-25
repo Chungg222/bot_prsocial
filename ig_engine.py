@@ -318,6 +318,7 @@ class InstagramWebClient:
         self._session_tokens: Dict[str, Any] = {}
         self._session_tokens_ts: float = 0.0
         self._uid_cache: Dict[str, str] = {}
+        self._uid_status: int = 0
         self._ig_www_claim: str = "0"
         self.diagnostic: Dict[str, Any] = {
             "stage": "", "http_status": None, "error_code": "",
@@ -578,13 +579,14 @@ class InstagramWebClient:
                 timeout=min(self.timeout, 12),
             )
             self._absorb_response_cookies(r)
+            self._uid_status = int(r.status_code)
             if r.status_code == 200:
                 uid = str((((r.json().get("data") or {}).get("user") or {}).get("id")) or "")
                 if uid:
                     self._uid_cache[key] = uid
                     return uid
         except Exception:
-            pass
+            self._uid_status = 0
         return ""
 
     def _extract_profile_context(self, username: str, force_refresh: bool = False) -> Dict[str, Any]:
@@ -644,19 +646,31 @@ class InstagramWebClient:
             or find_pat(r'"page_id":"profilePage_(\d+)"')
             or find_pat(r'"props":\{"id":"(\d+)"')
             or find_pat(r'"container_id":"(\d+)"')
-            or self._lookup_user_id_fast(username, profile_url)
         )
+        uid_status = 0
+        if not target_user_id:
+            target_user_id = self._lookup_user_id_fast(username, profile_url)
+            uid_status = self._uid_status
         if not target_user_id:
             low_html = html_txt.lower()
-            if any(marker in low_html for marker in (
+            if uid_status == 404 or any(marker in low_html for marker in (
                 "sorry, this page isn't available",
                 "the link you followed may be broken",
                 "trang này hiện không khả dụng",
+                "this account doesn't exist",
+                "tài khoản này không tồn tại",
+                "esta página no está disponible",
+                "esta página não está disponível",
             )):
                 self._diag("ig_context", code="target_unavailable")
                 return {"ok": False, "not_found": True, "error": f"Tài khoản IG @{username} không tồn tại hoặc đã bị khóa."}
+            if uid_status == 429:
+                self._diag("ig_context", code="rate_limited")
+                return {"ok": False, "rate_limited": True,
+                        "error": f"Instagram giới hạn tốc độ khi tra cứu @{username} (429)."}
             self._diag("ig_context", code="missing_target_id")
-            return {"ok": False, "error": f"Không lấy được user_id của @{username}."}
+            return {"ok": False, "error_code": "missing_target_id", "missing_target_id": True,
+                    "error": f"Không lấy được user_id của @{username}."}
         self._uid_cache[username.lower()] = target_user_id
 
         tokens = self._graphql_tokens(html_txt)

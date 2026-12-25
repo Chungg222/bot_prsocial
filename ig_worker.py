@@ -150,6 +150,8 @@ def _record_ig_diagnostic(trace: Optional[OrderTrace], ig_client, res: Dict[str,
         code = "network_error"
     elif res.get("missing_like_data") and not code:
         code = "missing_like_data"
+    elif res.get("missing_target_id") and not code:
+        code = "missing_target_id"
     elif not res.get("ok") and not code:
         code = "ig_error"
     if isinstance(diag.get("identity"), str) and diag["identity"]:
@@ -233,6 +235,8 @@ def execute_ig_order(
             outcome = "network_error"
         elif res.get("missing_like_data"):
             outcome = "missing_like_data"
+        elif res.get("missing_target_id"):
+            outcome = "missing_target_id"
         else:
             outcome = "ignored"
         if outcome in {"auth_expired", "rate_limited"} and not inbox.update_instagram_session(
@@ -909,7 +913,7 @@ class InstagramWorkerManager:
                         if res["outcome"] == "field_exception":
                             action_cooldowns[(account, action)] = time.time() + 60
                             worker.stats["last_error"] += f" · Chờ 60s trước khi nhận đơn {action} khác."
-                        elif res["outcome"] in {"network_error", "missing_like_data"}:
+                        elif res["outcome"] in {"network_error", "missing_like_data", "missing_target_id"}:
                             account_cooldowns[account] = time.time() + 60
                             worker.stats["last_error"] += " · Chờ 60s trước khi thử lại tài khoản này."
                         elif res["outcome"] == "auth_expired":

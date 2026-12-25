@@ -113,8 +113,8 @@ class InstagramAdapter:
         result = self.ig.execute_action(action, url._replace(query="", fragment="").geturl())
         if result.get("ok"):
             return "check", None
-        code = next((k for k in ("auth_expired", "field_exception", "rate_limited", "not_found") if result.get(k)),
-                    "instagram_not_confirmed")
+        code = next((k for k in ("auth_expired", "field_exception", "rate_limited", "not_found", "missing_target_id")
+                     if result.get(k)), "instagram_not_confirmed")
         if code == "instagram_not_confirmed" and self.ig.diagnostic.get("stage") == "ig_action":
             raise RuntimeError("mutation_outcome_unknown")
         return ("cancel" if result.get("not_found") else "ignore"), code
